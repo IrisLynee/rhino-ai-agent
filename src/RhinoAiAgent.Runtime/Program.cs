@@ -270,6 +270,391 @@ static async Task<TestResponse> TestModelAsync(HttpClient httpClient, RuntimeMod
     }
 }
 
+static async Task<PlanBuildResult> BuildExecutionPlanAsync(
+    HttpClient httpClient,
+    RuntimeModelSettings settings,
+    string userTask,
+    CancellationToken cancellationToken)
+{
+    var localPlan = TryBuildLocalExecutionPlan(userTask);
+    if (localPlan is not null)
+    {
+        var localJson = JsonSerializer.Serialize(localPlan, JsonOptions);
+        return new PlanBuildResult(true, "已识别为本地可执行建模任务。", localPlan, localJson);
+    }
+
+    if (string.IsNullOrWhiteSpace(settings.ApiKey))
+    {
+        return new PlanBuildResult(false, "请先填写 DeepSeek API key，或先试一个明确盒子任务：创建一个 10m x 6m x 3m 的盒子，命名为 TestBox。", null, "");
+    }
+
+    var prompt = string.Join(Environment.NewLine,
+        "把用户的 Rhino 建模任务转成安全的 JSON 操作计划。",
+        "只输出 JSON，不要 Markdown，不要解释。",
+        "当前只允许一种可执行操作：create_box。",
+        "如果无法映射为 create_box，让 operations 为空数组。",
+        "JSON 格式：",
+        "{",
+        "  \"summary\": \"一句话说明要做什么\",",
+        "  \"requiresConfirmation\": false,",
+        "  \"operations\": [",
+        "    {",
+        "      \"type\": \"create_box\",",
+        "      \"name\": \"TestBox\",",
+        "      \"dimensions\": {\"x\": 10, \"y\": 6, \"z\": 3},",
+        "      \"layer\": \"AI_Test\"",
+        "    }",
+        "  ],",
+        "  \"safetyNote\": \"不会删除现有对象\"",
+        "}",
+        "",
+        $"用户任务：{userTask}");
+
+    var result = await SendChatAsync(httpClient, settings, prompt, maxTokens: 512, cancellationToken);
+    if (!result.Ok)
+    {
+        return new PlanBuildResult(false, result.Message, null, "");
+    }
+
+    var json = ExtractJsonObject(result.Message);
+    var plan = ParseExecutionPlan(json);
+    if (plan is null)
+    {
+        return new PlanBuildResult(false, $"模型没有返回可解析的执行计划：\n\n{result.Message}", null, json);
+    }
+
+    return new PlanBuildResult(true, "已生成执行计划。", plan, json);
+}
+
+static ExecutionPlan? TryBuildLocalExecutionPlan(string userTask)
+{
+    var dimensionMatch = Regex.Match(
+        userTask,
+        @"(?<x>\d+(?:\.\d+)?)\s*m?\s*[xX×*]\s*(?<y>\d+(?:\.\d+)?)\s*m?\s*[xX×*]\s*(?<z>\d+(?:\.\d+)?)\s*m?",
+        RegexOptions.IgnoreCase);
+
+    if (!dimensionMatch.Success || !ContainsBoxIntent(userTask))
+    {
+        return null;
+    }
+
+    var name = ExtractObjectName(userTask);
+    var dimensions = new BoxDimensions(
+        ParseInvariantDouble(dimensionMatch.Groups["x"].Value),
+        ParseInvariantDouble(dimensionMatch.Groups["y"].Value),
+        ParseInvariantDouble(dimensionMatch.Groups["z"].Value));
+
+    return new ExecutionPlan(
+        $"创建盒子 {name}，尺寸 {dimensions.X:g}m x {dimensions.Y:g}m x {dimensions.Z:g}m。",
+        RequiresConfirmation: false,
+        Operations:
+        [
+            new ExecutionOperation("create_box", name, dimensions, "AI_Test")
+        ],
+        SafetyNote: "只新增对象，不删除现有对象。");
+}
+
+static bool ContainsBoxIntent(string text)
+{
+    return text.Contains("box", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("盒", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("箱", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("长方体", StringComparison.OrdinalIgnoreCase);
+}
+
+static string ExtractObjectName(string text)
+{
+    foreach (var pattern in new[]
+    {
+        @"命名为\s*(?<name>[\w\-\u4e00-\u9fff]+)",
+        @"名字(?:叫|为)\s*(?<name>[\w\-\u4e00-\u9fff]+)",
+        @"named\s+(?<name>[\w\-]+)",
+        @"name\s+(?<name>[\w\-]+)"
+    })
+    {
+        var match = Regex.Match(text, pattern, RegexOptions.IgnoreCase);
+        if (match.Success)
+        {
+            return SanitizeRhinoName(match.Groups["name"].Value);
+        }
+    }
+
+    return "AI_Box";
+}
+
+static string SanitizeRhinoName(string value)
+{
+    var trimmed = value.Trim();
+    return string.IsNullOrWhiteSpace(trimmed)
+        ? "AI_Box"
+        : Regex.Replace(trimmed, @"[^\w\-\u4e00-\u9fff]", "_");
+}
+
+static double ParseInvariantDouble(string value) =>
+    double.Parse(value, CultureInfo.InvariantCulture);
+
+static ExecutionPlan? ParseExecutionPlan(string json)
+{
+    try
+    {
+        var plan = JsonSerializer.Deserialize<ExecutionPlan>(json, JsonOptions);
+        if (plan is null)
+        {
+            return null;
+        }
+
+        var operations = plan.Operations
+            .Where(op => string.Equals(op.Type, "create_box", StringComparison.OrdinalIgnoreCase) && op.Dimensions is not null)
+            .Select(op => op with
+            {
+                Type = "create_box",
+                Name = SanitizeRhinoName(string.IsNullOrWhiteSpace(op.Name) ? "AI_Box" : op.Name),
+                Layer = string.IsNullOrWhiteSpace(op.Layer) ? "AI_Test" : op.Layer
+            })
+            .ToList();
+
+        return plan with
+        {
+            Summary = string.IsNullOrWhiteSpace(plan.Summary) ? "执行 Rhino 建模操作。" : plan.Summary,
+            Operations = operations,
+            SafetyNote = string.IsNullOrWhiteSpace(plan.SafetyNote) ? "只执行白名单操作。" : plan.SafetyNote
+        };
+    }
+    catch
+    {
+        return null;
+    }
+}
+
+static async Task<OperationExecutionResult> EnsureRhinoReadyAsync(
+    string routerPath,
+    RouterEnvironment routerEnvironment,
+    CancellationToken cancellationToken)
+{
+    var raw = await CallRhinoMcpToolAsync(
+        routerPath,
+        routerEnvironment,
+        "list_objects",
+        new Dictionary<string, object?> { ["limit"] = 5 },
+        cancellationToken);
+
+    var parsed = ParseRhinoToolResult(raw);
+    if (!parsed.Ok)
+    {
+        return OperationExecutionResult.Fail($"Rhino MCP 可达，但还不能操作 Rhino：{parsed.ErrorMessage}");
+    }
+
+    var autoSlot = parsed.AutoSpawnedSlotId is null ? "" : $" 自动接入 Rhino slot：{parsed.AutoSpawnedSlotId}。";
+    return OperationExecutionResult.Success($"Rhino MCP 已可操作。{autoSlot}list_objects 返回：\n```json\n{PrettyJson(parsed.PayloadJson)}\n```");
+}
+
+static async Task<OperationExecutionResult> ExecuteOperationAsync(
+    string routerPath,
+    RouterEnvironment routerEnvironment,
+    ExecutionOperation operation,
+    CancellationToken cancellationToken)
+{
+    if (!string.Equals(operation.Type, "create_box", StringComparison.OrdinalIgnoreCase))
+    {
+        return OperationExecutionResult.Fail($"暂不支持操作类型：{operation.Type}");
+    }
+
+    if (operation.Dimensions is not { } dimensions)
+    {
+        return OperationExecutionResult.Fail("create_box 缺少 dimensions。");
+    }
+
+    var script = BuildCreateBoxPython(operation.Name, operation.Layer ?? "AI_Test", dimensions);
+    var raw = await CallRhinoMcpToolAsync(
+        routerPath,
+        routerEnvironment,
+        "run_python",
+        new Dictionary<string, object?> { ["script"] = script },
+        cancellationToken);
+
+    var parsed = ParseRhinoToolResult(raw);
+    if (!parsed.Ok)
+    {
+        return OperationExecutionResult.Fail($"run_python 执行失败：{parsed.ErrorMessage}");
+    }
+
+    var stdout = ExtractJsonStringProperty(parsed.PayloadJson, "stdout");
+    var error = ExtractJsonStringProperty(parsed.PayloadJson, "error");
+    if (!string.IsNullOrWhiteSpace(error))
+    {
+        return OperationExecutionResult.Fail($"Rhino Python 报错：\n```text\n{error}\n```");
+    }
+
+    var verifyRaw = await CallRhinoMcpToolAsync(
+        routerPath,
+        routerEnvironment,
+        "list_objects",
+        new Dictionary<string, object?> { ["names"] = new[] { operation.Name }, ["limit"] = 10 },
+        cancellationToken);
+    var verify = ParseRhinoToolResult(verifyRaw);
+
+    var message = string.Join(
+        Environment.NewLine,
+        $"已在 Rhino 中创建对象 `{operation.Name}`。",
+        $"尺寸：{dimensions.X:g}m x {dimensions.Y:g}m x {dimensions.Z:g}m。",
+        $"图层：{operation.Layer ?? "AI_Test"}。",
+        "",
+        "执行脚本：",
+        $"```python\n{script}\n```",
+        "",
+        "Rhino 返回：",
+        $"```json\n{PrettyJson(stdout)}\n```",
+        "",
+        verify.Ok
+            ? $"验证结果：\n```json\n{PrettyJson(verify.PayloadJson)}\n```"
+            : $"验证失败：{verify.ErrorMessage}");
+
+    return OperationExecutionResult.Success(message);
+}
+
+static string BuildCreateBoxPython(string name, string layer, BoxDimensions dimensions)
+{
+    static string D(double value) => value.ToString("G17", CultureInfo.InvariantCulture);
+
+    return string.Join("\n",
+        "import json",
+        "import System.Drawing",
+        "import Rhino",
+        "from Rhino.Geometry import Box, Interval, Plane",
+        "",
+        "doc = __rhino_doc__",
+        $"name = {JsonSerializer.Serialize(name)}",
+        $"layer_name = {JsonSerializer.Serialize(layer)}",
+        $"x = {D(dimensions.X)}",
+        $"y = {D(dimensions.Y)}",
+        $"z = {D(dimensions.Z)}",
+        "",
+        "layer_index = doc.Layers.FindByFullPath(layer_name, -1)",
+        "if layer_index < 0:",
+        "    layer_index = doc.Layers.Add(layer_name, System.Drawing.Color.FromArgb(47, 113, 204))",
+        "",
+        "box = Box(Plane.WorldXY, Interval(0, x), Interval(0, y), Interval(0, z))",
+        "attrs = Rhino.DocObjects.ObjectAttributes()",
+        "attrs.Name = name",
+        "attrs.LayerIndex = layer_index",
+        "object_id = doc.Objects.AddBrep(box.ToBrep(), attrs)",
+        "doc.Views.Redraw()",
+        "",
+        "print(json.dumps({",
+        "    'created': True,",
+        "    'id': str(object_id),",
+        "    'name': name,",
+        "    'layer': layer_name,",
+        "    'dimensions': {'x': x, 'y': y, 'z': z}",
+        "}, ensure_ascii=False))");
+}
+
+static RhinoToolResult ParseRhinoToolResult(string raw)
+{
+    try
+    {
+        var text = ExtractFirstTextBlock(raw) ?? raw;
+        using var document = JsonDocument.Parse(text);
+        var root = document.RootElement;
+
+        if (root.TryGetProperty("error", out var errorElement) && errorElement.ValueKind is not JsonValueKind.Null and not JsonValueKind.Undefined)
+        {
+            var code = ReadStringProperty(errorElement, "code");
+            var message = ReadStringProperty(errorElement, "message");
+            return RhinoToolResult.Fail(string.IsNullOrWhiteSpace(code) ? message : $"{code}: {message}", "", null);
+        }
+
+        var payloadJson = root.TryGetProperty("payload", out var payload)
+            ? payload.GetRawText()
+            : "{}";
+
+        string? autoSlotId = null;
+        if (root.TryGetProperty("autoSpawnedSlot", out var slot) && slot.ValueKind == JsonValueKind.Object)
+        {
+            autoSlotId = ReadStringProperty(slot, "slotId");
+        }
+
+        return RhinoToolResult.Success(payloadJson, autoSlotId);
+    }
+    catch (Exception ex)
+    {
+        return RhinoToolResult.Fail($"无法解析 Rhino MCP 返回：{ex.Message}", raw, null);
+    }
+}
+
+static string? ExtractFirstTextBlock(string raw)
+{
+    using var document = JsonDocument.Parse(raw);
+    var root = document.RootElement;
+    if (!root.TryGetProperty("content", out var content) ||
+        content.ValueKind != JsonValueKind.Array ||
+        content.GetArrayLength() == 0)
+    {
+        return null;
+    }
+
+    var first = content[0];
+    return first.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String
+        ? text.GetString()
+        : null;
+}
+
+static string ExtractJsonObject(string text)
+{
+    var trimmed = text.Trim();
+    if (trimmed.StartsWith("```", StringComparison.Ordinal))
+    {
+        trimmed = Regex.Replace(trimmed, @"^```(?:json)?\s*", "", RegexOptions.IgnoreCase).Trim();
+        trimmed = Regex.Replace(trimmed, @"\s*```$", "").Trim();
+    }
+
+    var first = trimmed.IndexOf('{');
+    var last = trimmed.LastIndexOf('}');
+    return first >= 0 && last > first
+        ? trimmed[first..(last + 1)]
+        : trimmed;
+}
+
+static string PrettyJson(string json)
+{
+    if (string.IsNullOrWhiteSpace(json))
+    {
+        return "";
+    }
+
+    try
+    {
+        using var document = JsonDocument.Parse(json);
+        return JsonSerializer.Serialize(document.RootElement, new JsonSerializerOptions { WriteIndented = true });
+    }
+    catch
+    {
+        return json;
+    }
+}
+
+static string? ExtractJsonStringProperty(string json, string propertyName)
+{
+    try
+    {
+        using var document = JsonDocument.Parse(json);
+        return document.RootElement.TryGetProperty(propertyName, out var property) && property.ValueKind != JsonValueKind.Null
+            ? property.ToString()
+            : null;
+    }
+    catch
+    {
+        return null;
+    }
+}
+
+static string ReadStringProperty(JsonElement element, string propertyName)
+{
+    return element.TryGetProperty(propertyName, out var value) && value.ValueKind == JsonValueKind.String
+        ? value.GetString() ?? ""
+        : "";
+}
+
 static async Task<ModelCallResult> SendChatAsync(
     HttpClient httpClient,
     RuntimeModelSettings settings,
