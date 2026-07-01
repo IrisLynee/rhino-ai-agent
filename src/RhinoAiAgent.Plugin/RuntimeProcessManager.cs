@@ -1,6 +1,7 @@
 using Rhino;
 using System.Diagnostics;
 using System.Net.Http;
+using System.Reflection;
 
 namespace RhinoAiAgent.Plugin;
 
@@ -27,6 +28,7 @@ internal static class RuntimeProcessManager
         try
         {
             _runtimeProcess = Process.Start(startInfo);
+            AttachLogging(_runtimeProcess);
             RhinoApp.WriteLine("Rhino AI Agent runtime start requested.");
 
             if (WaitForHealthy(TimeSpan.FromSeconds(18)))
@@ -158,7 +160,7 @@ internal static class RuntimeProcessManager
 
     private static string? FindSolutionRoot()
     {
-        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        var directory = new DirectoryInfo(GetPluginDirectory());
         while (directory is not null)
         {
             if (File.Exists(Path.Combine(directory.FullName, "RhinoAiAgent.sln")))
@@ -176,5 +178,51 @@ internal static class RuntimeProcessManager
     {
         var root = FindSolutionRoot() ?? AppContext.BaseDirectory;
         return Path.Combine(root, ".runtime", "logs");
+    }
+
+    private static void AttachLogging(Process? process)
+    {
+        if (process is null)
+        {
+            return;
+        }
+
+        var logDirectory = GetLogDirectory();
+        Directory.CreateDirectory(logDirectory);
+        var stdoutPath = Path.Combine(logDirectory, "runtime.stdout.log");
+        var stderrPath = Path.Combine(logDirectory, "runtime.stderr.log");
+
+        process.OutputDataReceived += (_, args) => AppendLogLine(stdoutPath, args.Data);
+        process.ErrorDataReceived += (_, args) => AppendLogLine(stderrPath, args.Data);
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+    }
+
+    private static void AppendLogLine(string path, string? line)
+    {
+        if (line is null)
+        {
+            return;
+        }
+
+        try
+        {
+            File.AppendAllText(path, $"{DateTimeOffset.Now:O} {line}{Environment.NewLine}");
+        }
+        catch
+        {
+            // Logging must not break the Rhino command.
+        }
+    }
+
+    private static string GetPluginDirectory()
+    {
+        var assemblyPath = Assembly.GetExecutingAssembly().Location;
+        if (!string.IsNullOrWhiteSpace(assemblyPath))
+        {
+            return Path.GetDirectoryName(assemblyPath) ?? AppContext.BaseDirectory;
+        }
+
+        return AppContext.BaseDirectory;
     }
 }
