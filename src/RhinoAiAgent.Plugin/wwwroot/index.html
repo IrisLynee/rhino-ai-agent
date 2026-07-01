@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rhino AI Agent</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: "Segoe UI", Arial, sans-serif;
+      background: #f5f6f8;
+      color: #20242a;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #f5f6f8;
+    }
+
+    .app {
+      display: grid;
+      grid-template-rows: auto auto auto 1fr auto;
+      min-height: 100vh;
+    }
+
+    header {
+      padding: 14px 16px 10px;
+      border-bottom: 1px solid #d9dee7;
+      background: #ffffff;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 650;
+    }
+
+    .sub {
+      margin-top: 4px;
+      color: #647084;
+      font-size: 12px;
+    }
+
+    .settings {
+      display: grid;
+      gap: 8px;
+      padding: 12px 16px;
+      background: #eef2f7;
+      border-bottom: 1px solid #d9dee7;
+    }
+
+    label {
+      display: grid;
+      gap: 4px;
+      font-size: 12px;
+      color: #536070;
+    }
+
+    input {
+      width: 100%;
+      min-height: 34px;
+      border: 1px solid #c9d1dc;
+      border-radius: 6px;
+      padding: 7px 9px;
+      font: inherit;
+      color: #20242a;
+      background: #ffffff;
+    }
+
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .status {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      padding: 10px 16px 0;
+      background: #f5f6f8;
+    }
+
+    .pill {
+      border: 1px solid #d9dee7;
+      border-radius: 6px;
+      padding: 7px 8px;
+      background: #ffffff;
+      color: #465465;
+      font-size: 12px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .chat {
+      padding: 14px 16px;
+      overflow: auto;
+    }
+
+    .message {
+      border: 1px solid #d9dee7;
+      border-radius: 8px;
+      padding: 10px 12px;
+      background: #ffffff;
+      line-height: 1.45;
+      font-size: 13px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .message + .message {
+      margin-top: 10px;
+    }
+
+    footer {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 8px;
+      padding: 12px 16px 14px;
+      border-top: 1px solid #d9dee7;
+      background: #ffffff;
+    }
+
+    button {
+      min-height: 36px;
+      border: 0;
+      border-radius: 6px;
+      padding: 0 14px;
+      background: #2563eb;
+      color: #ffffff;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    button.secondary {
+      background: #465465;
+    }
+
+    button:disabled {
+      cursor: not-allowed;
+      opacity: 0.65;
+    }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <header>
+      <h1>Rhino AI Agent</h1>
+      <div class="sub">Internal demo | DeepSeek first | Rhino MCP execution</div>
+    </header>
+
+    <section class="settings" aria-label="Model settings">
+      <label>
+        Base URL
+        <input id="baseUrl" value="https://api.deepseek.com">
+      </label>
+      <div class="row">
+        <label>
+          Model
+          <input id="model" value="deepseek-v4-pro">
+        </label>
+        <label>
+          API Key
+          <input id="apiKey" placeholder="sk-..." type="password">
+        </label>
+      </div>
+      <div class="row">
+        <button class="secondary" id="testModel" type="button">Test Model</button>
+        <button class="secondary" id="testRhino" type="button">Test Rhino</button>
+      </div>
+      <button class="secondary" id="makePlan" type="button">Make Plan</button>
+    </section>
+
+    <section class="status" aria-label="Status">
+      <div class="pill" id="runtimeStatus">Runtime: checking</div>
+      <div class="pill" id="rhinoStatus">Rhino: panel loaded</div>
+    </section>
+
+    <section class="chat" aria-label="Chat">
+      <div class="message">Enter your DeepSeek API key, then click Test Model.</div>
+    </section>
+
+    <footer>
+      <input id="message" placeholder="Create a 10m x 6m x 3m box named TestBox">
+      <button id="send" type="button">Send</button>
+    </footer>
+  </main>
+
+  <script>
+    const runtimeUrl = "http://127.0.0.1:37892";
+    const chat = document.querySelector(".chat");
+    const runtimeStatus = document.querySelector("#runtimeStatus");
+    const rhinoStatus = document.querySelector("#rhinoStatus");
+    const baseUrl = document.querySelector("#baseUrl");
+    const model = document.querySelector("#model");
+    const apiKey = document.querySelector("#apiKey");
+    const message = document.querySelector("#message");
+    const send = document.querySelector("#send");
+    const testModel = document.querySelector("#testModel");
+    const testRhino = document.querySelector("#testRhino");
+    const makePlan = document.querySelector("#makePlan");
+
+    function addMessage(text) {
+      const node = document.createElement("div");
+      node.className = "message";
+      node.textContent = text;
+      chat.appendChild(node);
+      chat.scrollTop = chat.scrollHeight;
+    }
+
+    function currentSettings() {
+      return {
+        provider: "deepseek",
+        baseUrl: baseUrl.value.trim(),
+        model: model.value.trim(),
+        apiKey: apiKey.value.trim()
+      };
+    }
+
+    async function post(path, body) {
+      const response = await fetch(`${runtimeUrl}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+
+      return response.json();
+    }
+
+    async function checkHealth() {
+      try {
+        const response = await fetch(`${runtimeUrl}/health`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        runtimeStatus.textContent = `Runtime: ${data.status}`;
+      } catch (error) {
+        runtimeStatus.textContent = "Runtime: disconnected";
+      }
+    }
+
+    testModel.addEventListener("click", async () => {
+      testModel.disabled = true;
+      addMessage("Testing DeepSeek model connection...");
+      try {
+        const result = await post("/test/model", currentSettings());
+        addMessage(result.message);
+      } catch (error) {
+        addMessage(`Model test failed: ${error.message}`);
+      } finally {
+        testModel.disabled = false;
+      }
+    });
+
+    testRhino.addEventListener("click", async () => {
+      testRhino.disabled = true;
+      addMessage("Testing Rhino MCP connection...");
+      try {
+        const result = await post("/test/rhino", currentSettings());
+        rhinoStatus.textContent = result.ok ? "Rhino: connected" : "Rhino: pending";
+        addMessage(result.message);
+      } catch (error) {
+        addMessage(`Rhino test failed: ${error.message}`);
+      } finally {
+        testRhino.disabled = false;
+      }
+    });
+
+    send.addEventListener("click", async () => {
+      const text = message.value.trim();
+      if (!text) return;
+      addMessage(`You: ${text}`);
+      message.value = "";
+      send.disabled = true;
+      try {
+        const result = await post("/chat", { ...currentSettings(), message: text });
+        addMessage(`AI: ${result.reply}`);
+      } catch (error) {
+        addMessage(`Send failed: ${error.message}`);
+      } finally {
+        send.disabled = false;
+      }
+    });
+
+    makePlan.addEventListener("click", async () => {
+      const text = message.value.trim();
+      if (!text) {
+        addMessage("Write a Rhino task first.");
+        return;
+      }
+
+      makePlan.disabled = true;
+      addMessage(`Making operation plan for: ${text}`);
+      try {
+        const result = await post("/plan", { ...currentSettings(), message: text });
+        addMessage(`Plan: ${result.reply}`);
+      } catch (error) {
+        addMessage(`Plan failed: ${error.message}`);
+      } finally {
+        makePlan.disabled = false;
+      }
+    });
+
+    message.addEventListener("keydown", event => {
+      if (event.key === "Enter") {
+        send.click();
+      }
+    });
+
+    checkHealth();
+    setInterval(checkHealth, 3000);
+  </script>
+</body>
+</html>

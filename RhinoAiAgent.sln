@@ -1,0 +1,24 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RhinoAiAgent.Runtime", "src\RhinoAiAgent.Runtime\RhinoAiAgent.Runtime.csproj", "{3A63A0DD-C7E3-4C4B-921E-81A6AD228509}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RhinoAiAgent.Plugin", "src\RhinoAiAgent.Plugin\RhinoAiAgent.Plugin.csproj", "{D8160DFB-39B8-42EF-AC70-38A87B8E1664}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{3A63A0DD-C7E3-4C4B-921E-81A6AD228509}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{3A63A0DD-C7E3-4C4B-921E-81A6AD228509}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{3A63A0DD-C7E3-4C4B-921E-81A6AD228509}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{3A63A0DD-C7E3-4C4B-921E-81A6AD228509}.Release|Any CPU.Build.0 = Release|Any CPU
+		{D8160DFB-39B8-42EF-AC70-38A87B8E1664}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{D8160DFB-39B8-42EF-AC70-38A87B8E1664}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{D8160DFB-39B8-42EF-AC70-38A87B8E1664}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{D8160DFB-39B8-42EF-AC70-38A87B8E1664}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal

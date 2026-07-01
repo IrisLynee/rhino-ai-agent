@@ -1,0 +1,25 @@
+# Build outputs
+bin/
+obj/
+Debug/
+Release/
+
+# Runtime state and local caches
+.runtime/
+.vs/
+*.user
+*.suo
+*.log
+
+# Local secrets and environment files
+.env
+.env.*
+*.key
+*.pem
+secrets.json
+appsettings.Development.json
+
+# OS/editor noise
+Thumbs.db
+Desktop.ini
+.DS_Store
