@@ -103,7 +103,7 @@ app.MapPost("/chat", async (ChatRequest request, IHttpClientFactory httpClientFa
         return Results.Json(new ChatResponse("请先填写 DeepSeek API key，然后再发送任务。", false));
     }
 
-    var result = await SendChatAsync(httpClientFactory.CreateClient(), settings, request.Message, maxTokens: 512, thinkingMode: null, CancellationToken.None);
+    var result = await SendChatAsync(httpClientFactory.CreateClient(), settings, request.Message, maxTokens: 512, CancellationToken.None);
     return Results.Json(new ChatResponse(result.Message, false));
 });
 
@@ -142,7 +142,7 @@ app.MapPost("/plan", async (ChatRequest request, IHttpClientFactory httpClientFa
         "",
         $"用户任务：{request.Message}");
 
-    var result = await SendChatAsync(httpClientFactory.CreateClient(), settings, prompt, maxTokens: 512, thinkingMode: null, CancellationToken.None);
+    var result = await SendChatAsync(httpClientFactory.CreateClient(), settings, prompt, maxTokens: 512, CancellationToken.None);
     return Results.Json(new ChatResponse(result.Message, result.Ok));
 });
 
@@ -174,7 +174,7 @@ static async Task<TestResponse> TestModelAsync(HttpClient httpClient, RuntimeMod
 {
     try
     {
-        var result = await SendChatAsync(httpClient, settings, "请只回复 ok，用来测试模型连接。", maxTokens: 32, thinkingMode: "disabled", cancellationToken);
+        var result = await SendChatAsync(httpClient, settings, "请只回复 ok，用来测试模型连接。", maxTokens: 32, cancellationToken);
         if (!result.Ok)
         {
             return new TestResponse(false, result.Message);
@@ -203,7 +203,6 @@ static async Task<ModelCallResult> SendChatAsync(
     RuntimeModelSettings settings,
     string message,
     int maxTokens,
-    string? thinkingMode,
     CancellationToken cancellationToken)
 {
     try
@@ -231,11 +230,6 @@ static async Task<ModelCallResult> SendChatAsync(
             ["stream"] = false,
             ["max_tokens"] = maxTokens
         };
-
-        if (!string.IsNullOrWhiteSpace(thinkingMode))
-        {
-            payload["thinking"] = new { type = thinkingMode };
-        }
 
         request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
@@ -284,7 +278,7 @@ static string FormatModelError(HttpStatusCode statusCode, string body)
     {
         HttpStatusCode.BadRequest => "请求格式不对，请检查请求体。",
         HttpStatusCode.Unauthorized => "API key 不正确或未生效。",
-        (HttpStatusCode)402 => "账号余额不足，请检查 DeepSeek 账户余额。",
+        HttpStatusCode.PaymentRequired => "账号余额不足，请检查 DeepSeek 账户余额。",
         (HttpStatusCode)422 => "参数不合法，请重点检查模型名、base URL 和 thinking 设置。",
         (HttpStatusCode)429 => "请求太频繁，请稍后重试。",
         HttpStatusCode.InternalServerError or HttpStatusCode.ServiceUnavailable => "DeepSeek 服务端暂时不可用，请稍后重试。",
