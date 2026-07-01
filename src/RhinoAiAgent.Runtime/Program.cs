@@ -1,10 +1,12 @@
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 const string DefaultModelBaseUrl = "https://api.deepseek.com";
 const string DefaultModel = "deepseek-v4-pro";
@@ -75,13 +77,10 @@ app.MapPost("/test/rhino", async () =>
 
     try
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
         var routerEnvironment = CreateRouterEnvironment();
-        var result = await CallRhinoMcpToolAsync(routerPath, routerEnvironment, "list_slots", new Dictionary<string, object?>(), cts.Token);
-        var stateNote = routerEnvironment.HomeOverride is null
-            ? ""
-            : $" 使用临时状态目录：{routerEnvironment.HomeOverride}";
-        return Results.Json(new TestResponse(true, $"Rhino MCP 连接成功。list_slots 返回：{result}{stateNote}"));
+        var readiness = await EnsureRhinoReadyAsync(routerPath, routerEnvironment, cts.Token);
+        return Results.Json(new TestResponse(readiness.Ok, readiness.Message));
     }
     catch (Exception ex)
     {
@@ -105,6 +104,79 @@ app.MapPost("/chat", async (ChatRequest request, IHttpClientFactory httpClientFa
 
     var result = await SendChatAsync(httpClientFactory.CreateClient(), settings, request.Message, maxTokens: 512, CancellationToken.None);
     return Results.Json(new ChatResponse(result.Message, false));
+});
+
+app.MapPost("/execute", async (ChatRequest request, IHttpClientFactory httpClientFactory) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Message))
+    {
+        return Results.Json(new ExecuteResponse(false, "请输入要在 Rhino 中执行的任务。", false));
+    }
+
+    var routerPath = FindRhinoMcpRouter();
+    if (routerPath is null)
+    {
+        return Results.Json(new ExecuteResponse(false, "找不到 Rhino MCP router。请确认 Rhino-MCP-Platform 已经通过 Yak 安装。", false));
+    }
+
+    var settings = MergeChatSettings(modelSettings, request);
+    var planResult = await BuildExecutionPlanAsync(
+        httpClientFactory.CreateClient(),
+        settings,
+        request.Message,
+        CancellationToken.None);
+
+    if (!planResult.Ok || planResult.Plan is null)
+    {
+        return Results.Json(new ExecuteResponse(false, planResult.Message, false));
+    }
+
+    if (planResult.Plan.Operations.Count == 0)
+    {
+        return Results.Json(new ExecuteResponse(
+            false,
+            $"我还没有可执行的 Rhino 操作。\n\n当前执行器只支持 `create_box`。你可以先试：创建一个 10m x 6m x 3m 的盒子，命名为 TestBox。\n\n计划：\n```json\n{PrettyJson(planResult.PlanJson)}\n```",
+            false));
+    }
+
+    try
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(180));
+        var routerEnvironment = CreateRouterEnvironment();
+        var readiness = await EnsureRhinoReadyAsync(routerPath, routerEnvironment, cts.Token);
+        if (!readiness.Ok)
+        {
+            return Results.Json(new ExecuteResponse(false, readiness.Message, false));
+        }
+
+        var executed = new List<string>();
+        foreach (var operation in planResult.Plan.Operations.Take(3))
+        {
+            var execution = await ExecuteOperationAsync(routerPath, routerEnvironment, operation, cts.Token);
+            if (!execution.Ok)
+            {
+                return Results.Json(new ExecuteResponse(false, execution.Message, executed.Count > 0));
+            }
+
+            executed.Add(execution.Message);
+        }
+
+        var reply = string.Join(
+            Environment.NewLine + Environment.NewLine,
+            new[]
+            {
+                $"已执行：{planResult.Plan.Summary}",
+                readiness.Message,
+                string.Join(Environment.NewLine + Environment.NewLine, executed),
+                $"执行计划：\n```json\n{PrettyJson(planResult.PlanJson)}\n```"
+            });
+
+        return Results.Json(new ExecuteResponse(true, reply, true));
+    }
+    catch (Exception ex)
+    {
+        return Results.Json(new ExecuteResponse(false, $"执行 Rhino 操作失败：{ex.Message}", false));
+    }
 });
 
 app.MapPost("/plan", async (ChatRequest request, IHttpClientFactory httpClientFactory) =>
