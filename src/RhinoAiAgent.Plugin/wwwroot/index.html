@@ -24,7 +24,7 @@
 
     .app {
       display: grid;
-      grid-template-rows: auto auto auto 1fr auto;
+      grid-template-rows: auto auto auto auto 1fr auto;
       min-height: 100vh;
     }
 
@@ -86,6 +86,44 @@
       background: #f5f6f8;
     }
 
+    .diagnostics {
+      display: grid;
+      gap: 8px;
+      padding: 10px 16px 0;
+      background: #f5f6f8;
+    }
+
+    details {
+      border: 1px solid #d9dee7;
+      border-radius: 6px;
+      background: #ffffff;
+      color: #465465;
+      font-size: 12px;
+    }
+
+    summary {
+      cursor: pointer;
+      padding: 8px 10px;
+      font-weight: 600;
+    }
+
+    .diag-body {
+      display: grid;
+      gap: 8px;
+      padding: 0 10px 10px;
+    }
+
+    .diag-list {
+      max-height: 90px;
+      overflow: auto;
+      border: 1px solid #eef2f7;
+      border-radius: 6px;
+      padding: 7px 8px;
+      background: #fafbfc;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
     .pill {
       border: 1px solid #d9dee7;
       border-radius: 6px;
@@ -111,8 +149,45 @@
       background: #ffffff;
       line-height: 1.45;
       font-size: 13px;
-      white-space: pre-wrap;
       overflow-wrap: anywhere;
+    }
+
+    .message p {
+      margin: 0;
+      white-space: pre-wrap;
+    }
+
+    .message p + p {
+      margin-top: 8px;
+    }
+
+    .message code {
+      font-family: Consolas, "Cascadia Mono", monospace;
+      background: #eef2f7;
+      border: 1px solid #d9dee7;
+      border-radius: 4px;
+      padding: 1px 4px;
+      overflow-wrap: anywhere;
+    }
+
+    .message pre {
+      margin: 8px 0 0;
+      border: 1px solid #c9d1dc;
+      border-radius: 6px;
+      padding: 10px 12px;
+      background: #17202a;
+      color: #edf2f7;
+      overflow: auto;
+      white-space: pre;
+    }
+
+    .message pre code {
+      display: block;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: inherit;
+      overflow-wrap: normal;
     }
 
     .message + .message {
@@ -121,7 +196,7 @@
 
     footer {
       display: grid;
-      grid-template-columns: 1fr auto;
+      grid-template-columns: 1fr auto auto;
       gap: 8px;
       padding: 12px 16px 14px;
       border-top: 1px solid #d9dee7;
@@ -144,6 +219,10 @@
       background: #465465;
     }
 
+    button.danger {
+      background: #b42318;
+    }
+
     button:disabled {
       cursor: not-allowed;
       opacity: 0.65;
@@ -154,7 +233,7 @@
   <main class="app">
     <header>
       <h1>Rhino AI Agent</h1>
-      <div class="sub">Internal demo | DeepSeek first | Rhino MCP execution</div>
+      <div class="sub">Phase 2 | MCP tool agent | Rhino MCP execution</div>
     </header>
 
     <section class="settings" aria-label="Model settings">
@@ -184,13 +263,32 @@
       <div class="pill" id="rhinoStatus">Rhino: panel loaded</div>
     </section>
 
+    <section class="diagnostics" aria-label="Diagnostics">
+      <details>
+        <summary id="diagnosticsSummary">MCP diagnostics: checking</summary>
+        <div class="diag-body">
+          <div class="pill" id="routerStatus">Router: unknown</div>
+          <div class="pill" id="slotStatus">Slot: unknown</div>
+          <div>
+            <strong>Available tools</strong>
+            <div class="diag-list" id="toolList">No tools discovered yet.</div>
+          </div>
+          <div>
+            <strong>Recent tool calls</strong>
+            <div class="diag-list" id="toolCallList">No tool calls yet.</div>
+          </div>
+        </div>
+      </details>
+    </section>
+
     <section class="chat" aria-label="Chat">
       <div class="message">Enter your DeepSeek API key, then click Test Model.</div>
     </section>
 
     <footer>
-      <input id="message" placeholder="Create a 10m x 6m x 3m box named TestBox">
+      <input id="message" placeholder="List objects, or describe a Rhino modeling task">
       <button id="send" type="button">Send</button>
+      <button class="danger" id="stop" type="button" disabled>Stop</button>
     </footer>
   </main>
 
@@ -199,19 +297,69 @@
     const chat = document.querySelector(".chat");
     const runtimeStatus = document.querySelector("#runtimeStatus");
     const rhinoStatus = document.querySelector("#rhinoStatus");
+    const diagnosticsSummary = document.querySelector("#diagnosticsSummary");
+    const routerStatus = document.querySelector("#routerStatus");
+    const slotStatus = document.querySelector("#slotStatus");
+    const toolList = document.querySelector("#toolList");
+    const toolCallList = document.querySelector("#toolCallList");
     const baseUrl = document.querySelector("#baseUrl");
     const model = document.querySelector("#model");
     const apiKey = document.querySelector("#apiKey");
     const message = document.querySelector("#message");
     const send = document.querySelector("#send");
+    const stop = document.querySelector("#stop");
     const testModel = document.querySelector("#testModel");
     const testRhino = document.querySelector("#testRhino");
     const makePlan = document.querySelector("#makePlan");
 
+    function escapeHtml(value) {
+      return value
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
+    }
+
+    function renderInlineCode(text) {
+      return escapeHtml(text).replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    }
+
+    function renderMessageText(text) {
+      const parts = [];
+      const fence = /```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g;
+      let lastIndex = 0;
+      let match;
+
+      while ((match = fence.exec(text)) !== null) {
+        if (match.index > lastIndex) {
+          parts.push(...renderParagraphs(text.slice(lastIndex, match.index)));
+        }
+
+        const lang = match[1] ? ` data-lang="${escapeHtml(match[1])}"` : "";
+        parts.push(`<pre${lang}><code>${escapeHtml(match[2].trim())}</code></pre>`);
+        lastIndex = fence.lastIndex;
+      }
+
+      if (lastIndex < text.length) {
+        parts.push(...renderParagraphs(text.slice(lastIndex)));
+      }
+
+      return parts.join("");
+    }
+
+    function renderParagraphs(text) {
+      return text
+        .split(/\n{2,}/)
+        .map(part => part.trim())
+        .filter(Boolean)
+        .map(part => `<p>${renderInlineCode(part)}</p>`);
+    }
+
     function addMessage(text) {
       const node = document.createElement("div");
       node.className = "message";
-      node.textContent = text;
+      node.innerHTML = renderMessageText(text);
       chat.appendChild(node);
       chat.scrollTop = chat.scrollHeight;
     }
@@ -233,6 +381,10 @@
       });
 
       if (!response.ok) {
+        if (response.status === 404 && path === "/execute") {
+          throw new Error("The runtime is an old version and does not support direct execution. Close Rhino and old RhinoAiAgent.Runtime processes, then reopen the panel.");
+        }
+
         throw new Error(`HTTP ${response.status}`);
       }
 
@@ -244,9 +396,23 @@
         const response = await fetch(`${runtimeUrl}/health`);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = await response.json();
-        runtimeStatus.textContent = `Runtime: ${data.status}`;
+        runtimeStatus.textContent = data.canExecute
+          ? `Runtime: ${data.status}${data.isExecuting ? " | executing" : ""}`
+          : "Runtime: old version";
+        diagnosticsSummary.textContent = `MCP diagnostics: ${data.toolCount || 0} tools`;
+        routerStatus.textContent = data.routerPath ? `Router: ${data.routerPath}` : "Router: not found yet";
+        slotStatus.textContent = data.slotStatus ? `Slot: ${data.slotStatus}` : "Slot: unknown";
+        toolList.textContent = data.availableTools && data.availableTools.length
+          ? data.availableTools.join(", ")
+          : "No tools discovered yet. Click Test Rhino or send a task.";
+        toolCallList.textContent = data.recentToolCalls && data.recentToolCalls.length
+          ? data.recentToolCalls.map(call => `${call.tool}: ${call.status} - ${call.resultSummary}`).join("\n")
+          : "No tool calls yet.";
+        stop.disabled = !data.isExecuting && !send.disabled;
       } catch (error) {
         runtimeStatus.textContent = "Runtime: disconnected";
+        diagnosticsSummary.textContent = "MCP diagnostics: disconnected";
+        stop.disabled = true;
       }
     }
 
@@ -283,13 +449,30 @@
       addMessage(`You: ${text}`);
       message.value = "";
       send.disabled = true;
+      stop.disabled = false;
       try {
-        const result = await post("/chat", { ...currentSettings(), message: text });
+        const result = await post("/execute", { ...currentSettings(), message: text });
+        rhinoStatus.textContent = result.executed ? "Rhino: executed" : "Rhino: pending";
         addMessage(`AI: ${result.reply}`);
+        if (result.toolCalls && result.toolCalls.length) {
+          addMessage(`Tools:\n${result.toolCalls.map(call => `- ${call.tool}: ${call.status} - ${call.resultSummary}`).join("\n")}`);
+        }
       } catch (error) {
         addMessage(`Send failed: ${error.message}`);
       } finally {
         send.disabled = false;
+        stop.disabled = true;
+      }
+    });
+
+    stop.addEventListener("click", async () => {
+      stop.disabled = true;
+      addMessage("Stop requested.");
+      try {
+        const result = await post("/cancel", {});
+        addMessage(result.message);
+      } catch (error) {
+        addMessage(`Stop failed: ${error.message}`);
       }
     });
 

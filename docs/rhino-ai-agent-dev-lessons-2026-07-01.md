@@ -309,6 +309,119 @@ Send
 6. 输入 DeepSeek API key 后点击 `Test Model`。
 7. 测试 `/chat` 和 `/plan`。
 
+## Phase 2 runtime 测试记录（2026-07-03）
+
+### 11. 后端 runtime 当前状态
+
+当前 runtime 已经进入第二阶段的 MCP tool-calling agent 形态，不再只是让模型输出静态 JSON 计划。
+
+本轮后端读取到的关键状态：
+
+```text
+status: ok
+service: RhinoAiAgent.Runtime
+version: 1.0.0.0
+buildMarker: phase2-no-create-box-template-v2
+canExecute: true
+executionMode: mcp-tool-agent
+supportsCancel: true
+isExecuting: false
+slotStatus: connected: armadillo
+toolCount: 29
+routerPath: C:\Users\HP\AppData\Roaming\McNeel\Rhinoceros\packages\8.0\Rhino-MCP-Platform\0.1.5\router\win-x64\rhino-mcp-router.exe
+```
+
+当前已经能从官方 Rhino MCP router 读取真实工具列表，并在 `/health`、`/tools`、UI 诊断区里展示。可用工具覆盖文档/slot、Rhino 基础操作、视口、Python/C# 脚本、Grasshopper 1 批量图操作等 29 个工具。
+
+已确认可用的核心链路：
+
+- `list_objects` 能读取当前 Rhino 文档对象。
+- `get_viewport_image` 能返回视口图像与场景 metadata。
+- `run_python` 能完成多对象创建、图层整理、批量阵列等 Rhino 内部操作。
+- 第二阶段已移除旧的 `create_box` 本地模板，避免复杂任务被错误压缩成“只创建一个盒子”。
+- `/cancel` 已作为 agent loop 中止入口保留。
+
+### 12. 本轮建模测试结论
+
+测试中已验证多对象创建能力开始恢复：
+
+- “创建 10 个台阶”经过一次修正后可通过 `run_python` 完成。
+- “创建 12 根柱子，3x4 排列”可通过 `run_python` 批量完成。
+- “建 6 个 6x6x6 的立方体，排列成 2x3 的矩阵”最终能在 Rhino 文档中得到 6 个 Brep，并可被 `list_objects` 验证。
+
+同时暴露出几个稳定性问题：
+
+- 模型有时会尝试 `import rhino3dm`，但 Rhino MCP 的脚本运行环境不是离线 `rhino3dm`，而是 Rhino 内部 Python，应使用 `Rhino.Geometry`、`Rhino.DocObjects` 和 `__rhino_doc__`。
+- `get_viewport_image` 曾因参数传成数组而失败，说明需要把简单向量 `[x,y,z]` 自动转换为 schema 需要的 `{x,y,z}` 对象。
+- `run_command` 对中文 Rhino 命令、交互式命令和连续参数不稳定，例如缩放时把 `2` 当成未知命令。
+- `run_python` 第一次失败后模型能修正，但 6 步循环上限有时会导致“任务已经完成但最终回复停在 Stopped after 6 tool-calling steps”。
+- 新建对象可能没有命名、仍在默认图层，后续需要统一对象命名、图层、验证输出。
+- Rhino MCP 工具返回内容有时是 JSON，有时是纯文本或包在 MCP content text 里，runtime 需要更宽容的解析与摘要。
+
+### 13. skill 与第三方 Rhino MCP 的可借鉴点
+
+第三方 `jingcheng-chen/rhinomcp` 不是一个可以直接复制大量 `run_python` 模板的仓库。它的 Python 部分主要是 MCP tool wrapper，真正执行 Rhino 操作的部分仍然在 Rhino 侧插件/接口里。
+
+它更值得借鉴的是工具抽象方式：
+
+- `create_objects`：把创建多个对象作为一类高层工具，而不是只暴露单个盒子。
+- `modify_objects`：把移动、旋转、缩放、删除等编辑操作收敛到稳定工具。
+- `select_objects`：让选择逻辑独立出来，避免每个脚本自己处理对象查询。
+- `update_object_attributes`：把改名、改图层、改材质等属性编辑变成稳定入口。
+- `measure_objects` / `analyze_objects`：把测量、分析、验证作为建模后的反馈工具。
+- Grasshopper 批量图工具：适合后续把参数化建模从自由 Python 扩展到可视化图生成。
+
+产品方向应继续使用 McNeel 官方 Rhino-MCP-Platform 作为底座，吸收第三方项目的工具 schema 和任务分层思想，在我们 runtime 中实现“稳定操作层”。这样比直接替换官方底座更稳，因为官方 router 已经解决了 Rhino 8、slot、Yak 包、视口、Grasshopper 等基础连接问题。
+
+可以把官方 `cc-plugin` 里的 agent 思路整理成内部 skills：
+
+- `rhino-modeller`：负责创建几何、阵列、布尔、基础造型。
+- `rhino-inspector`：负责读取对象、视口、bounding box、数量、单位、错误诊断。
+- `rhino-organizer`：负责命名、图层、材质、选择集、对象清理。
+- `rhino-drafter`：负责尺寸、标注、出图和文档化。
+
+这些 skills 不一定一开始做成外部可安装 Codex skill，更适合先内置为 runtime 的 prompt/workflow 配置：模型接到任务后先判断任务类型，再选择稳定模板或官方 MCP tool。
+
+### 14. Rhino Python 模板优化方向
+
+Python 模板不是替代 Rhino 原生命令，而是在 AI 场景下把常见高频操作包装成“可预测、可验证、可重试”的稳定动作。
+
+模板编写约束：
+
+- 使用 `__rhino_doc__` 作为当前 Rhino 文档入口。
+- 使用 `Rhino.Geometry`、`Rhino.DocObjects`、`System.Guid` 等 RhinoCommon API。
+- 不使用 `rhino3dm`，因为它主要用于离线读写 3dm 文件，不适合当前 Rhino 内部执行环境。
+- 不使用 `scriptcontext.doc` 作为主要入口，减少运行上下文差异。
+- 不读取本机文件，不访问网络，不读取环境变量，不启动进程。
+- 脚本结果统一用 stdout 输出 JSON，至少包含 `ok`、`created/modified/selected`、`ids`、`count`、`bbox`、`warnings`。
+
+建议优先增加的模板：
+
+- `create_objects_batch`：一次创建多个盒子、圆柱、球、曲线、面，并返回对象 id。
+- `create_objects_grid`：创建矩阵、线性阵列、圆形阵列，解决“6 个立方体只建 1 个”的问题。
+- `scale_selected`：按选择集缩放，支持基点、中心点、比例。
+- `rotate_selected`：按选择集旋转，支持角度、轴、中心点。
+- `move_selected`：按向量移动选择集。
+- `rename_objects`：按 id、当前选择、名称匹配批量改名。
+- `set_object_layer`：创建/复用图层并移动对象。
+- `select_by_name`：按名称、类型、图层选择对象。
+- `verify_objects`：读取数量、类型、图层、名称、bounding box，作为执行后验证。
+
+调度策略：
+
+- 创建、移动、旋转、缩放、改名、改图层、列表查询优先走稳定模板。
+- 复杂曲面、布尔、参数化构造再让模型自由生成 `run_python`。
+- 自由脚本失败一次后，把错误和当前对象状态回灌给模型，只允许修正一次再重试。
+- 高风险文件/网络/环境/进程能力继续拦截，并尽量从模型可见工具列表中隐藏，不只是在执行阶段报错。
+
+下一步 runtime 优化重点：
+
+- 在模型工具列表里隐藏 `open_doc`、`save_doc`、`close_doc`、`close_slot` 等高风险工具。
+- 对 viewport/camera 等工具增加参数自动修正，例如 `[0,0,0]` 转 `{x:0,y:0,z:0}`。
+- 增加 Rhino MCP 返回值解析容错，兼容 MCP content text、JSON 字符串、纯文本错误。
+- 工具执行后强制走 `list_objects` 或 bbox 验证，必要时再取 viewport snapshot。
+- 把“任务已经完成但达到 6 步上限”的情况识别为成功完成，而不是只返回停止信息。
+
 ## 下阶段建议
 
 ### Phase A：把演示链路跑稳

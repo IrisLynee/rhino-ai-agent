@@ -1,6 +1,5 @@
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
-using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -10,6 +9,9 @@ using System.Text.RegularExpressions;
 
 const string DefaultModelBaseUrl = "https://api.deepseek.com";
 const string DefaultModel = "deepseek-v4-pro";
+const string ExecutionMode = "mcp-tool-agent";
+const string RuntimeBuildMarker = "phase2-no-create-box-template-v2";
+const int MaxAgentSteps = 6;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls("http://127.0.0.1:37892");
@@ -31,11 +33,66 @@ var modelSettings = new RuntimeModelSettings(
     Model: DefaultModel,
     ApiKey: "");
 
-app.MapGet("/health", () => Results.Json(new HealthResponse(
-    Status: "ok",
-    Service: "RhinoAiAgent.Runtime",
-    Version: typeof(Program).Assembly.GetName().Version?.ToString() ?? "dev",
-    TimeUtc: DateTimeOffset.UtcNow)));
+var executionStateLock = new object();
+CancellationTokenSource? activeExecutionCts = null;
+DateTimeOffset? activeExecutionStartedAt = null;
+
+var diagnosticsLock = new object();
+var lastTools = new List<McpToolDescriptor>();
+var lastRouterPath = "";
+var lastSlotStatus = "unknown";
+var recentToolCalls = new List<ToolCallLog>();
+
+app.MapGet("/health", () =>
+{
+    var routerPath = FindRhinoMcpRouter() ?? "";
+    lock (diagnosticsLock)
+    {
+        if (!string.IsNullOrWhiteSpace(routerPath))
+        {
+            lastRouterPath = routerPath;
+        }
+
+        return Results.Json(new HealthResponse(
+            Status: "ok",
+            Service: "RhinoAiAgent.Runtime",
+            Version: typeof(Program).Assembly.GetName().Version?.ToString() ?? "dev",
+            BuildMarker: RuntimeBuildMarker,
+            CanExecute: true,
+            ExecutionMode: ExecutionMode,
+            SupportsCancel: true,
+            IsExecuting: activeExecutionCts is not null,
+            RouterPath: lastRouterPath,
+            SlotStatus: lastSlotStatus,
+            ToolCount: lastTools.Count,
+            AvailableTools: lastTools.Select(tool => tool.Name).ToArray(),
+            RecentToolCalls: recentToolCalls.TakeLast(12).ToArray(),
+            TimeUtc: DateTimeOffset.UtcNow));
+    }
+});
+
+app.MapGet("/tools", async () =>
+{
+    var routerPath = FindRhinoMcpRouter();
+    if (routerPath is null)
+    {
+        return Results.Json(new ToolsResponse(false, "Rhino MCP router was not found.", "", []));
+    }
+
+    try
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var routerEnvironment = CreateRouterEnvironment();
+        await using var client = await CreateRhinoMcpClientAsync(routerPath, routerEnvironment, cts.Token);
+        var tools = await DiscoverRhinoToolsAsync(client, cts.Token);
+        UpdateToolDiagnostics(routerPath, tools);
+        return Results.Json(new ToolsResponse(true, $"Discovered {tools.Count} Rhino MCP tools.", routerPath, tools));
+    }
+    catch (Exception ex)
+    {
+        return Results.Json(new ToolsResponse(false, $"Tool discovery failed: {ex.Message}", routerPath, []));
+    }
+});
 
 app.MapPost("/settings/model", (ModelSettingsRequest request) =>
 {
@@ -44,7 +101,7 @@ app.MapPost("/settings/model", (ModelSettingsRequest request) =>
         Provider = string.IsNullOrWhiteSpace(request.Provider) ? "deepseek" : request.Provider.Trim(),
         BaseUrl = string.IsNullOrWhiteSpace(request.BaseUrl) ? DefaultModelBaseUrl : request.BaseUrl.Trim().TrimEnd('/'),
         Model = string.IsNullOrWhiteSpace(request.Model) ? DefaultModel : request.Model.Trim(),
-        ApiKey = string.IsNullOrWhiteSpace(request.ApiKey) ? modelSettings.ApiKey : request.ApiKey.Trim()
+        ApiKey = string.IsNullOrWhiteSpace(request.ApiKey) ? modelSettings.ApiKey : NormalizeApiKey(request.ApiKey)
     };
 
     return Results.Json(new ModelSettingsResponse(
@@ -60,7 +117,7 @@ app.MapPost("/test/model", async (ModelSettingsRequest request, IHttpClientFacto
 
     if (string.IsNullOrWhiteSpace(settings.ApiKey))
     {
-        return Results.Json(new TestResponse(false, "请先填写 DeepSeek API key。"));
+        return Results.Json(new TestResponse(false, "Please enter an API key first."));
     }
 
     var result = await TestModelAsync(httpClientFactory.CreateClient(), settings, CancellationToken.None);
@@ -72,19 +129,37 @@ app.MapPost("/test/rhino", async () =>
     var routerPath = FindRhinoMcpRouter();
     if (routerPath is null)
     {
-        return Results.Json(new TestResponse(false, "找不到 Rhino MCP router。请确认 Rhino-MCP-Platform 已经通过 Yak 安装。"));
+        return Results.Json(new TestResponse(false, "Rhino MCP router was not found. Install Rhino-MCP-Platform with Yak first."));
     }
 
     try
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
         var routerEnvironment = CreateRouterEnvironment();
-        var readiness = await EnsureRhinoReadyAsync(routerPath, routerEnvironment, cts.Token);
-        return Results.Json(new TestResponse(readiness.Ok, readiness.Message));
+        await using var client = await CreateRhinoMcpClientAsync(routerPath, routerEnvironment, cts.Token);
+        var tools = await DiscoverRhinoToolsAsync(client, cts.Token);
+        UpdateToolDiagnostics(routerPath, tools);
+        var slot = await EnsureRhinoSlotAsync(client, tools, cts.Token);
+        var readiness = await EnsureRhinoReadyAsync(client, tools, slot, cts.Token);
+        return Results.Json(new TestResponse(readiness.Ok, $"{readiness.Message}\n\nTools: {string.Join(", ", tools.Select(tool => tool.Name))}"));
     }
     catch (Exception ex)
     {
-        return Results.Json(new TestResponse(false, $"Rhino MCP 测试失败：{ex.Message}"));
+        return Results.Json(new TestResponse(false, $"Rhino MCP test failed: {ex.Message}"));
+    }
+});
+
+app.MapPost("/cancel", () =>
+{
+    lock (executionStateLock)
+    {
+        if (activeExecutionCts is null)
+        {
+            return Results.Json(new TestResponse(false, "No Rhino task is currently running."));
+        }
+
+        activeExecutionCts.Cancel();
+        return Results.Json(new TestResponse(true, "Stop requested for the current Rhino task."));
     }
 });
 
@@ -92,14 +167,14 @@ app.MapPost("/chat", async (ChatRequest request, IHttpClientFactory httpClientFa
 {
     if (string.IsNullOrWhiteSpace(request.Message))
     {
-        return Results.Json(new ChatResponse("请输入任务。", false));
+        return Results.Json(new ChatResponse("Please enter a message.", false));
     }
 
     var settings = MergeChatSettings(modelSettings, request);
 
     if (string.IsNullOrWhiteSpace(settings.ApiKey))
     {
-        return Results.Json(new ChatResponse("请先填写 DeepSeek API key，然后再发送任务。", false));
+        return Results.Json(new ChatResponse("Please enter an API key first.", false));
     }
 
     var result = await SendChatAsync(httpClientFactory.CreateClient(), settings, request.Message, maxTokens: 512, CancellationToken.None);
@@ -110,72 +185,114 @@ app.MapPost("/execute", async (ChatRequest request, IHttpClientFactory httpClien
 {
     if (string.IsNullOrWhiteSpace(request.Message))
     {
-        return Results.Json(new ExecuteResponse(false, "请输入要在 Rhino 中执行的任务。", false));
+        return Results.Json(new ExecuteResponse(false, "Please enter a Rhino task.", false));
     }
 
-    var routerPath = FindRhinoMcpRouter();
-    if (routerPath is null)
+    CancellationTokenSource executionCts;
+    lock (executionStateLock)
     {
-        return Results.Json(new ExecuteResponse(false, "找不到 Rhino MCP router。请确认 Rhino-MCP-Platform 已经通过 Yak 安装。", false));
-    }
+        if (activeExecutionCts is not null)
+        {
+            var started = activeExecutionStartedAt is null ? "" : $" Started at {activeExecutionStartedAt:HH:mm:ss}.";
+            return Results.Json(new ExecuteResponse(false, $"A Rhino task is already running.{started} Click Stop to cancel it.", false));
+        }
 
-    var settings = MergeChatSettings(modelSettings, request);
-    var planResult = await BuildExecutionPlanAsync(
-        httpClientFactory.CreateClient(),
-        settings,
-        request.Message,
-        CancellationToken.None);
-
-    if (!planResult.Ok || planResult.Plan is null)
-    {
-        return Results.Json(new ExecuteResponse(false, planResult.Message, false));
-    }
-
-    if (planResult.Plan.Operations.Count == 0)
-    {
-        return Results.Json(new ExecuteResponse(
-            false,
-            $"我还没有可执行的 Rhino 操作。\n\n当前执行器只支持 `create_box`。你可以先试：创建一个 10m x 6m x 3m 的盒子，命名为 TestBox。\n\n计划：\n```json\n{PrettyJson(planResult.PlanJson)}\n```",
-            false));
+        executionCts = new CancellationTokenSource(TimeSpan.FromMinutes(6));
+        activeExecutionCts = executionCts;
+        activeExecutionStartedAt = DateTimeOffset.Now;
     }
 
     try
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(180));
+        var cancellationToken = executionCts.Token;
+        var routerPath = FindRhinoMcpRouter();
+        if (routerPath is null)
+        {
+            return Results.Json(new ExecuteResponse(false, "Rhino MCP router was not found. Install Rhino-MCP-Platform with Yak first.", false));
+        }
+
+        var settings = MergeChatSettings(modelSettings, request);
         var routerEnvironment = CreateRouterEnvironment();
-        var readiness = await EnsureRhinoReadyAsync(routerPath, routerEnvironment, cts.Token);
-        if (!readiness.Ok)
+        await using var client = await CreateRhinoMcpClientAsync(routerPath, routerEnvironment, cancellationToken);
+        var tools = await DiscoverRhinoToolsAsync(client, cancellationToken);
+        UpdateToolDiagnostics(routerPath, tools);
+
+        if (tools.Count == 0)
         {
-            return Results.Json(new ExecuteResponse(false, readiness.Message, false));
+            return Results.Json(new ExecuteResponse(false, "Rhino MCP is connected, but it returned no callable tools.", false));
         }
 
-        var executed = new List<string>();
-        foreach (var operation in planResult.Plan.Operations.Take(3))
+        var slot = await EnsureRhinoSlotAsync(client, tools, cancellationToken);
+        var localPlan = TryBuildLocalExecutionPlan(request.Message);
+        if (localPlan is not null)
         {
-            var execution = await ExecuteOperationAsync(routerPath, routerEnvironment, operation, cts.Token);
-            if (!execution.Ok)
+            var localExecution = await ExecutePlanAsync(client, tools, localPlan, slot, cancellationToken);
+            return Results.Json(new ExecuteResponse(
+                localExecution.Ok,
+                localExecution.Message,
+                localExecution.Executed,
+                localExecution.ToolCalls,
+                localExecution.SafetyBlocked));
+        }
+
+        if (!string.IsNullOrWhiteSpace(settings.ApiKey))
+        {
+            var agentResult = await RunToolCallingAgentAsync(
+                httpClientFactory.CreateClient(),
+                settings,
+                client,
+                tools,
+                request.Message,
+                slot,
+                cancellationToken);
+
+            if (agentResult.Ok || agentResult.ToolCalls.Count > 0 || !agentResult.CanFallback)
             {
-                return Results.Json(new ExecuteResponse(false, execution.Message, executed.Count > 0));
+                return Results.Json(new ExecuteResponse(
+                    agentResult.Ok,
+                    agentResult.Message,
+                    agentResult.ToolCalls.Count > 0,
+                    agentResult.ToolCalls,
+                    agentResult.SafetyBlocked));
             }
-
-            executed.Add(execution.Message);
         }
 
-        var reply = string.Join(
-            Environment.NewLine + Environment.NewLine,
-            new[]
-            {
-                $"已执行：{planResult.Plan.Summary}",
-                readiness.Message,
-                string.Join(Environment.NewLine + Environment.NewLine, executed),
-                $"执行计划：\n```json\n{PrettyJson(planResult.PlanJson)}\n```"
-            });
+        var planResult = await BuildExecutionPlanAsync(
+            httpClientFactory.CreateClient(),
+            settings,
+            request.Message,
+            tools,
+            cancellationToken);
 
-        return Results.Json(new ExecuteResponse(true, reply, true));
+        if (!planResult.Ok || planResult.Plan is null)
+        {
+            return Results.Json(new ExecuteResponse(false, planResult.Message, false));
+        }
+
+        var execution = await ExecutePlanAsync(client, tools, planResult.Plan, slot, cancellationToken);
+        var reply = $"{execution.Message}\n\nFallback plan:\n```json\n{PrettyJson(planResult.PlanJson)}\n```";
+        return Results.Json(new ExecuteResponse(execution.Ok, reply, execution.Executed, execution.ToolCalls, execution.SafetyBlocked));
+    }
+    catch (OperationCanceledException)
+    {
+        return Results.Json(new ExecuteResponse(false, "The current Rhino task was stopped.", false));
     }
     catch (Exception ex)
     {
-        return Results.Json(new ExecuteResponse(false, $"执行 Rhino 操作失败：{ex.Message}", false));
+        return Results.Json(new ExecuteResponse(false, $"Rhino execution failed: {ex.Message}", false));
+    }
+    finally
+    {
+        lock (executionStateLock)
+        {
+            if (ReferenceEquals(activeExecutionCts, executionCts))
+            {
+                activeExecutionCts = null;
+                activeExecutionStartedAt = null;
+            }
+        }
+
+        executionCts.Dispose();
     }
 });
 
@@ -183,134 +300,345 @@ app.MapPost("/plan", async (ChatRequest request, IHttpClientFactory httpClientFa
 {
     if (string.IsNullOrWhiteSpace(request.Message))
     {
-        return Results.Json(new ChatResponse("请输入任务。", false));
+        return Results.Json(new ChatResponse("Please enter a Rhino task.", false));
+    }
+
+    var routerPath = FindRhinoMcpRouter();
+    var tools = new List<McpToolDescriptor>();
+    if (routerPath is not null)
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            await using var client = await CreateRhinoMcpClientAsync(routerPath, CreateRouterEnvironment(), cts.Token);
+            tools = await DiscoverRhinoToolsAsync(client, cts.Token);
+            UpdateToolDiagnostics(routerPath, tools);
+        }
+        catch
+        {
+            // Planning can still fall back to local or static planning.
+        }
     }
 
     var settings = MergeChatSettings(modelSettings, request);
+    var planResult = await BuildExecutionPlanAsync(
+        httpClientFactory.CreateClient(),
+        settings,
+        request.Message,
+        tools,
+        CancellationToken.None);
 
-    if (string.IsNullOrWhiteSpace(settings.ApiKey))
+    if (!planResult.Ok)
     {
-        return Results.Json(new ChatResponse("请先填写 DeepSeek API key，然后再生成操作计划。", false));
+        return Results.Json(new ChatResponse(planResult.Message, false));
     }
 
-    var prompt = string.Join(Environment.NewLine,
-        "请把用户的 Rhino 建模任务转成一个安全、简短的操作计划。",
-        "只输出 JSON，不要 Markdown，不要解释。",
-        "JSON 格式：",
-        "{",
-        "  \"summary\": \"一句话说明要做什么\",",
-        "  \"requiresConfirmation\": true,",
-        "  \"operations\": [",
-        "    {",
-        "      \"type\": \"create_box\",",
-        "      \"name\": \"TestBox\",",
-        "      \"dimensions\": {\"x\": 10, \"y\": 6, \"z\": 3},",
-        "      \"layer\": \"AI_Test\"",
-        "    }",
-        "  ],",
-        "  \"safetyNote\": \"不会删除现有对象\"",
-        "}",
-        "如果用户任务不是建模任务，也按上面 JSON 给出 summary，并让 operations 为空数组。",
-        "",
-        $"用户任务：{request.Message}");
-
-    var result = await SendChatAsync(httpClientFactory.CreateClient(), settings, prompt, maxTokens: 512, CancellationToken.None);
-    return Results.Json(new ChatResponse(result.Message, result.Ok));
+    return Results.Json(new ChatResponse(
+        $"Operation plan:\n```json\n{PrettyJson(planResult.PlanJson)}\n```",
+        planResult.Plan?.RequiresConfirmation ?? false));
 });
 
 app.Run();
 
-static RuntimeModelSettings MergeSettings(RuntimeModelSettings current, ModelSettingsRequest request)
-{
-    return current with
+static RuntimeModelSettings MergeSettings(RuntimeModelSettings current, ModelSettingsRequest request) =>
+    current with
     {
         Provider = string.IsNullOrWhiteSpace(request.Provider) ? current.Provider : request.Provider.Trim(),
         BaseUrl = string.IsNullOrWhiteSpace(request.BaseUrl) ? current.BaseUrl : request.BaseUrl.Trim().TrimEnd('/'),
         Model = string.IsNullOrWhiteSpace(request.Model) ? current.Model : request.Model.Trim(),
-        ApiKey = string.IsNullOrWhiteSpace(request.ApiKey) ? current.ApiKey : request.ApiKey.Trim()
+        ApiKey = string.IsNullOrWhiteSpace(request.ApiKey) ? current.ApiKey : NormalizeApiKey(request.ApiKey)
     };
-}
 
-static RuntimeModelSettings MergeChatSettings(RuntimeModelSettings current, ChatRequest request)
-{
-    return current with
+static RuntimeModelSettings MergeChatSettings(RuntimeModelSettings current, ChatRequest request) =>
+    current with
     {
         Provider = string.IsNullOrWhiteSpace(request.Provider) ? current.Provider : request.Provider.Trim(),
         BaseUrl = string.IsNullOrWhiteSpace(request.BaseUrl) ? current.BaseUrl : request.BaseUrl.Trim().TrimEnd('/'),
         Model = string.IsNullOrWhiteSpace(request.Model) ? current.Model : request.Model.Trim(),
-        ApiKey = string.IsNullOrWhiteSpace(request.ApiKey) ? current.ApiKey : request.ApiKey.Trim()
+        ApiKey = string.IsNullOrWhiteSpace(request.ApiKey) ? current.ApiKey : NormalizeApiKey(request.ApiKey)
     };
-}
 
 static async Task<TestResponse> TestModelAsync(HttpClient httpClient, RuntimeModelSettings settings, CancellationToken cancellationToken)
 {
     try
     {
-        var result = await SendChatAsync(httpClient, settings, "请只回复 ok，用来测试模型连接。", maxTokens: 32, cancellationToken);
+        var result = await SendChatAsync(httpClient, settings, "Reply with exactly: ok", maxTokens: 32, cancellationToken);
         if (!result.Ok)
         {
             return new TestResponse(false, result.Message);
         }
 
         return string.IsNullOrWhiteSpace(result.Message)
-            ? new TestResponse(false, "模型返回为空，请检查模型名。")
-            : new TestResponse(true, $"模型连接成功：{result.Message}");
+            ? new TestResponse(false, "The model returned an empty response.")
+            : new TestResponse(true, $"Model connected: {result.Message}");
     }
     catch (HttpRequestException ex)
     {
-        return new TestResponse(false, $"网络或接口连接失败：{ex.Message}");
+        return new TestResponse(false, $"Network or API connection failed: {ex.Message}");
     }
     catch (TaskCanceledException)
     {
-        return new TestResponse(false, "模型请求超时，请检查网络、base URL 或模型服务状态。");
+        return new TestResponse(false, "The model request timed out.");
     }
     catch (Exception ex)
     {
-        return new TestResponse(false, $"模型测试失败：{ex.Message}");
+        return new TestResponse(false, $"Model test failed: {ex.Message}");
     }
+}
+
+async Task<AgentExecutionResult> RunToolCallingAgentAsync(
+    HttpClient httpClient,
+    RuntimeModelSettings settings,
+    McpClient client,
+    IReadOnlyList<McpToolDescriptor> tools,
+    string userTask,
+    string? slot,
+    CancellationToken cancellationToken)
+{
+    if (tools.Count == 0)
+    {
+        return AgentExecutionResult.Fail("No Rhino MCP tools are available.", canFallback: true);
+    }
+
+    var messages = new List<Dictionary<string, object?>>
+    {
+        new()
+        {
+            ["role"] = "system",
+            ["content"] = string.Join("\n",
+                "You are Rhino AI Agent running inside Rhino.",
+                "Use the provided Rhino MCP tools to inspect and modify the current Rhino document.",
+                "Prefer tool calls over prose. Use run_python with __rhino_doc__ for geometry edits.",
+                "Do not access local files, URLs, environment variables, or external processes.",
+                "For selected-object tasks, call get_selection first when available.",
+                "After changing geometry, verify with list_objects when useful.",
+                "When done, give a concise final answer with what changed.")
+        },
+        new() { ["role"] = "user", ["content"] = userTask }
+    };
+
+    var toolCalls = new List<ToolCallLog>();
+    var safetyBlocked = false;
+
+    for (var step = 0; step < MaxAgentSteps; step++)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var chat = await SendToolChatAsync(httpClient, settings, messages, tools, cancellationToken);
+        if (!chat.Ok)
+        {
+            return toolCalls.Count == 0
+                ? AgentExecutionResult.Fail(chat.Message, canFallback: true)
+                : AgentExecutionResult.Fail($"{chat.Message}\n\nExecuted tools:\n{FormatToolCalls(toolCalls)}", toolCalls, safetyBlocked, canFallback: false);
+        }
+
+        if (chat.ToolCalls.Count == 0)
+        {
+            var message = string.IsNullOrWhiteSpace(chat.Message)
+                ? $"Done.\n\nExecuted tools:\n{FormatToolCalls(toolCalls)}"
+                : $"{chat.Message}\n\nExecuted tools:\n{FormatToolCalls(toolCalls)}";
+            return AgentExecutionResult.Success(message, toolCalls, safetyBlocked);
+        }
+
+        var assistantMessage = new Dictionary<string, object?>
+        {
+            ["role"] = "assistant",
+            ["content"] = chat.Message ?? ""
+        };
+        if (chat.RawToolCalls.HasValue)
+        {
+            assistantMessage["tool_calls"] = chat.RawToolCalls.Value.Clone();
+        }
+
+        messages.Add(assistantMessage);
+
+        foreach (var toolCall in chat.ToolCalls)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var execution = await ExecuteToolCallAsync(client, tools, toolCall.Name, toolCall.Arguments, slot, cancellationToken);
+            if (execution.SafetyBlocked)
+            {
+                safetyBlocked = true;
+            }
+
+            toolCalls.Add(execution.Log);
+            AddRecentToolCall(execution.Log);
+
+            messages.Add(new Dictionary<string, object?>
+            {
+                ["role"] = "tool",
+                ["tool_call_id"] = toolCall.Id,
+                ["content"] = execution.ModelContent
+            });
+
+            if (!execution.Ok && execution.SafetyBlocked)
+            {
+                return AgentExecutionResult.Fail(
+                    $"Blocked unsafe tool call `{toolCall.Name}`: {execution.ModelContent}",
+                    toolCalls,
+                    safetyBlocked,
+                    canFallback: false);
+            }
+        }
+    }
+
+    return AgentExecutionResult.Success(
+        $"Stopped after {MaxAgentSteps} tool-calling steps.\n\nExecuted tools:\n{FormatToolCalls(toolCalls)}",
+        toolCalls,
+        safetyBlocked);
+}
+
+static async Task<ToolChatResult> SendToolChatAsync(
+    HttpClient httpClient,
+    RuntimeModelSettings settings,
+    IReadOnlyList<Dictionary<string, object?>> messages,
+    IReadOnlyList<McpToolDescriptor> tools,
+    CancellationToken cancellationToken)
+{
+    try
+    {
+        var endpointText = $"{settings.BaseUrl.TrimEnd('/')}/chat/completions";
+        if (!Uri.TryCreate(endpointText, UriKind.Absolute, out var endpoint) ||
+            (endpoint.Scheme != Uri.UriSchemeHttps && endpoint.Scheme != Uri.UriSchemeHttp))
+        {
+            return ToolChatResult.Fail($"Base URL is invalid: {settings.BaseUrl}");
+        }
+
+        var apiKey = NormalizeApiKey(settings.ApiKey);
+        var apiKeyIssue = ValidateApiKeyForHeader(apiKey);
+        if (apiKeyIssue is not null)
+        {
+            return ToolChatResult.Fail(apiKeyIssue);
+        }
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["model"] = settings.Model,
+            ["messages"] = messages,
+            ["stream"] = false,
+            ["max_tokens"] = 1600,
+            ["tools"] = tools.Select(ToOpenAiToolDefinition).ToArray(),
+            ["tool_choice"] = "auto"
+        };
+
+        request.Content = new StringContent(JsonSerializer.Serialize(payload, CreateJsonOptions()), Encoding.UTF8, "application/json");
+        using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        requestCts.CancelAfter(TimeSpan.FromSeconds(90));
+        using var response = await httpClient.SendAsync(request, requestCts.Token);
+        var body = await response.Content.ReadAsStringAsync(requestCts.Token);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            return ToolChatResult.Fail(FormatModelError(response.StatusCode, body));
+        }
+
+        using var document = JsonDocument.Parse(body);
+        var message = document.RootElement
+            .GetProperty("choices")[0]
+            .GetProperty("message");
+
+        var content = message.TryGetProperty("content", out var contentElement) && contentElement.ValueKind == JsonValueKind.String
+            ? contentElement.GetString() ?? ""
+            : "";
+
+        var calls = new List<ModelToolCall>();
+        JsonElement? rawCalls = null;
+        if (message.TryGetProperty("tool_calls", out var toolCallsElement) && toolCallsElement.ValueKind == JsonValueKind.Array)
+        {
+            rawCalls = toolCallsElement.Clone();
+            foreach (var call in toolCallsElement.EnumerateArray())
+            {
+                var id = ReadStringProperty(call, "id");
+                if (!call.TryGetProperty("function", out var function))
+                {
+                    continue;
+                }
+
+                var name = ReadStringProperty(function, "name");
+                var argumentsJson = ReadStringProperty(function, "arguments");
+                var arguments = ParseToolArguments(argumentsJson);
+                if (!string.IsNullOrWhiteSpace(name))
+                {
+                    calls.Add(new ModelToolCall(string.IsNullOrWhiteSpace(id) ? Guid.NewGuid().ToString("N") : id, name, arguments));
+                }
+            }
+        }
+
+        return ToolChatResult.Success(content, calls, rawCalls);
+    }
+    catch (TaskCanceledException)
+    {
+        return ToolChatResult.Fail("The model request timed out.");
+    }
+    catch (Exception ex)
+    {
+        return ToolChatResult.Fail($"Tool-calling request failed: {ex.Message}");
+    }
+}
+
+static Dictionary<string, object?> ToOpenAiToolDefinition(McpToolDescriptor tool)
+{
+    var schema = ParseJsonElementOrDefault(tool.InputSchemaJson, DefaultObjectSchema());
+    return new Dictionary<string, object?>
+    {
+        ["type"] = "function",
+        ["function"] = new Dictionary<string, object?>
+        {
+            ["name"] = tool.Name,
+            ["description"] = string.IsNullOrWhiteSpace(tool.Description) ? $"Call Rhino MCP tool {tool.Name}." : tool.Description,
+            ["parameters"] = schema
+        }
+    };
 }
 
 static async Task<PlanBuildResult> BuildExecutionPlanAsync(
     HttpClient httpClient,
     RuntimeModelSettings settings,
     string userTask,
+    IReadOnlyList<McpToolDescriptor> availableTools,
     CancellationToken cancellationToken)
 {
     var localPlan = TryBuildLocalExecutionPlan(userTask);
     if (localPlan is not null)
     {
-        var localJson = JsonSerializer.Serialize(localPlan, JsonOptions);
-        return new PlanBuildResult(true, "已识别为本地可执行建模任务。", localPlan, localJson);
+        var localJson = JsonSerializer.Serialize(localPlan, CreateJsonOptions());
+        return new PlanBuildResult(true, "Recognized as a local Rhino template task.", localPlan, localJson);
     }
 
     if (string.IsNullOrWhiteSpace(settings.ApiKey))
     {
-        return new PlanBuildResult(false, "请先填写 DeepSeek API key，或先试一个明确盒子任务：创建一个 10m x 6m x 3m 的盒子，命名为 TestBox。", null, "");
+        return new PlanBuildResult(false, "Please enter an API key, or try a supported local template such as listing objects or scaling selected objects.", null, "");
     }
 
-    var prompt = string.Join(Environment.NewLine,
-        "把用户的 Rhino 建模任务转成安全的 JSON 操作计划。",
-        "只输出 JSON，不要 Markdown，不要解释。",
-        "当前只允许一种可执行操作：create_box。",
-        "如果无法映射为 create_box，让 operations 为空数组。",
-        "JSON 格式：",
+    var toolsText = availableTools.Count == 0
+        ? "No live MCP tools were discovered. Prefer run_python, list_objects, get_selection, and run_command only if available."
+        : string.Join("\n", availableTools.Select(tool => $"- {tool.Name}: {tool.Description} schema={tool.InputSchemaJson}"));
+
+    var prompt = string.Join("\n",
+        "Convert the user's Rhino task into a safe Rhino MCP tool-call plan.",
+        "Return JSON only. Do not use Markdown.",
+        "Only use tools from this live MCP list:",
+        toolsText,
+        "Do not use open_doc, save_doc, close_doc, or close_slot.",
+        "Do not access local files, URLs, environment variables, or external processes.",
+        "For geometry edits, prefer run_python with __rhino_doc__.",
+        "JSON format:",
         "{",
-        "  \"summary\": \"一句话说明要做什么\",",
+        "  \"summary\": \"one sentence\",",
         "  \"requiresConfirmation\": false,",
         "  \"operations\": [",
-        "    {",
-        "      \"type\": \"create_box\",",
-        "      \"name\": \"TestBox\",",
-        "      \"dimensions\": {\"x\": 10, \"y\": 6, \"z\": 3},",
-        "      \"layer\": \"AI_Test\"",
-        "    }",
+        "    { \"tool\": \"list_objects\", \"note\": \"inspect objects\", \"arguments\": { \"limit\": 100 } }",
         "  ],",
-        "  \"safetyNote\": \"不会删除现有对象\"",
+        "  \"safetyNote\": \"no file/network/env/process access\"",
         "}",
         "",
-        $"用户任务：{userTask}");
+        $"User task: {userTask}");
 
-    var result = await SendChatAsync(httpClient, settings, prompt, maxTokens: 512, cancellationToken);
+    var result = await SendChatAsync(httpClient, settings, prompt, maxTokens: 1600, cancellationToken);
     if (!result.Ok)
     {
         return new PlanBuildResult(false, result.Message, null, "");
@@ -320,104 +648,126 @@ static async Task<PlanBuildResult> BuildExecutionPlanAsync(
     var plan = ParseExecutionPlan(json);
     if (plan is null)
     {
-        return new PlanBuildResult(false, $"模型没有返回可解析的执行计划：\n\n{result.Message}", null, json);
+        return new PlanBuildResult(false, $"The model did not return a parseable execution plan:\n\n{result.Message}", null, json);
     }
 
-    return new PlanBuildResult(true, "已生成执行计划。", plan, json);
+    return new PlanBuildResult(true, "Generated fallback plan.", plan, json);
 }
 
 static ExecutionPlan? TryBuildLocalExecutionPlan(string userTask)
 {
-    var dimensionMatch = Regex.Match(
-        userTask,
-        @"(?<x>\d+(?:\.\d+)?)\s*m?\s*[xX×*]\s*(?<y>\d+(?:\.\d+)?)\s*m?\s*[xX×*]\s*(?<z>\d+(?:\.\d+)?)\s*m?",
-        RegexOptions.IgnoreCase);
-
-    if (!dimensionMatch.Success || !ContainsBoxIntent(userTask))
+    if (TryBuildListObjectsPlan(userTask, out var listPlan))
     {
-        return null;
+        return listPlan;
     }
 
-    var name = ExtractObjectName(userTask);
-    var dimensions = new BoxDimensions(
-        ParseInvariantDouble(dimensionMatch.Groups["x"].Value),
-        ParseInvariantDouble(dimensionMatch.Groups["y"].Value),
-        ParseInvariantDouble(dimensionMatch.Groups["z"].Value));
+    if (TryBuildScaleSelectionPlan(userTask, out var scalePlan))
+    {
+        return scalePlan;
+    }
 
-    return new ExecutionPlan(
-        $"创建盒子 {name}，尺寸 {dimensions.X:g}m x {dimensions.Y:g}m x {dimensions.Z:g}m。",
+    return null;
+}
+
+static bool TryBuildListObjectsPlan(string userTask, out ExecutionPlan? plan)
+{
+    plan = null;
+    if (!Regex.IsMatch(userTask, @"\b(list|show|inspect)\b", RegexOptions.IgnoreCase) &&
+        !Regex.IsMatch(userTask, @"\u5217\u51fa|\u67e5\u770b|\u68c0\u67e5"))
+    {
+        return false;
+    }
+
+    if (!Regex.IsMatch(userTask, @"object|objects|geometry|\u7269\u4f53|\u5bf9\u8c61|\u51e0\u4f55", RegexOptions.IgnoreCase))
+    {
+        return false;
+    }
+
+    plan = new ExecutionPlan(
+        "List current Rhino document objects.",
         RequiresConfirmation: false,
         Operations:
         [
-            new ExecutionOperation("create_box", name, dimensions, "AI_Test")
+            new ExecutionOperation
+            {
+                Tool = "list_objects",
+                Note = "List document objects",
+                Arguments = new Dictionary<string, object?> { ["limit"] = 100 }
+            }
         ],
-        SafetyNote: "只新增对象，不删除现有对象。");
+        SafetyNote: "Read-only query.");
+    return true;
 }
 
-static bool ContainsBoxIntent(string text)
+static bool TryBuildScaleSelectionPlan(string userTask, out ExecutionPlan? plan)
 {
-    return text.Contains("box", StringComparison.OrdinalIgnoreCase) ||
-        text.Contains("盒", StringComparison.OrdinalIgnoreCase) ||
-        text.Contains("箱", StringComparison.OrdinalIgnoreCase) ||
-        text.Contains("长方体", StringComparison.OrdinalIgnoreCase);
-}
-
-static string ExtractObjectName(string text)
-{
-    foreach (var pattern in new[]
+    plan = null;
+    if (!Regex.IsMatch(userTask, @"scale|resize|enlarge|shrink|\u653e\u5927|\u7f29\u5c0f|\u7f29\u653e", RegexOptions.IgnoreCase))
     {
-        @"命名为\s*(?<name>[\w\-\u4e00-\u9fff]+)",
-        @"名字(?:叫|为)\s*(?<name>[\w\-\u4e00-\u9fff]+)",
-        @"named\s+(?<name>[\w\-]+)",
-        @"name\s+(?<name>[\w\-]+)"
-    })
-    {
-        var match = Regex.Match(text, pattern, RegexOptions.IgnoreCase);
-        if (match.Success)
-        {
-            return SanitizeRhinoName(match.Groups["name"].Value);
-        }
+        return false;
     }
 
-    return "AI_Box";
-}
+    if (!Regex.IsMatch(userTask, @"selected|selection|\u9009\u4e2d|\u5df2\u9009", RegexOptions.IgnoreCase))
+    {
+        return false;
+    }
 
-static string SanitizeRhinoName(string value)
-{
-    var trimmed = value.Trim();
-    return string.IsNullOrWhiteSpace(trimmed)
-        ? "AI_Box"
-        : Regex.Replace(trimmed, @"[^\w\-\u4e00-\u9fff]", "_");
+    var factor = 2.0;
+    var match = Regex.Match(userTask, @"(?<factor>\d+(?:\.\d+)?)\s*(?:x|times|\u500d)", RegexOptions.IgnoreCase);
+    if (match.Success)
+    {
+        factor = ParseInvariantDouble(match.Groups["factor"].Value);
+    }
+
+    plan = new ExecutionPlan(
+        $"Scale selected objects by {factor:g}.",
+        RequiresConfirmation: false,
+        Operations:
+        [
+            new ExecutionOperation
+            {
+                Tool = "run_python",
+                Note = $"Scale selected objects by {factor:g}",
+                Arguments = new Dictionary<string, object?>
+                {
+                    ["script"] = BuildScaleSelectionPython(factor)
+                }
+            },
+            new ExecutionOperation
+            {
+                Tool = "list_objects",
+                Note = "Verify document after scaling",
+                Arguments = new Dictionary<string, object?> { ["limit"] = 100 }
+            }
+        ],
+        SafetyNote: "Only transforms selected Rhino document objects.");
+    return true;
 }
 
 static double ParseInvariantDouble(string value) =>
-    double.Parse(value, CultureInfo.InvariantCulture);
+    double.Parse(value, System.Globalization.CultureInfo.InvariantCulture);
 
 static ExecutionPlan? ParseExecutionPlan(string json)
 {
     try
     {
-        var plan = JsonSerializer.Deserialize<ExecutionPlan>(json, JsonOptions);
+        var plan = JsonSerializer.Deserialize<ExecutionPlan>(json, CreateJsonOptions());
         if (plan is null)
         {
             return null;
         }
 
         var operations = plan.Operations
-            .Where(op => string.Equals(op.Type, "create_box", StringComparison.OrdinalIgnoreCase) && op.Dimensions is not null)
-            .Select(op => op with
-            {
-                Type = "create_box",
-                Name = SanitizeRhinoName(string.IsNullOrWhiteSpace(op.Name) ? "AI_Box" : op.Name),
-                Layer = string.IsNullOrWhiteSpace(op.Layer) ? "AI_Test" : op.Layer
-            })
+            .Select(NormalizeOperation)
+            .Where(op => !string.IsNullOrWhiteSpace(op.Tool))
+            .Take(8)
             .ToList();
 
         return plan with
         {
-            Summary = string.IsNullOrWhiteSpace(plan.Summary) ? "执行 Rhino 建模操作。" : plan.Summary,
+            Summary = string.IsNullOrWhiteSpace(plan.Summary) ? "Run Rhino modeling operations." : plan.Summary,
             Operations = operations,
-            SafetyNote = string.IsNullOrWhiteSpace(plan.SafetyNote) ? "只执行白名单操作。" : plan.SafetyNote
+            SafetyNote = string.IsNullOrWhiteSpace(plan.SafetyNote) ? "Blocked file, network, environment, and process access." : plan.SafetyNote
         };
     }
     catch
@@ -426,128 +776,444 @@ static ExecutionPlan? ParseExecutionPlan(string json)
     }
 }
 
+static ExecutionOperation NormalizeOperation(ExecutionOperation operation)
+{
+    var tool = string.IsNullOrWhiteSpace(operation.Tool)
+        ? operation.Type
+        : operation.Tool;
+
+    return new ExecutionOperation
+    {
+        Tool = tool?.Trim(),
+        Note = operation.Note,
+        Arguments = NormalizeArguments(operation.Arguments)
+    };
+}
+
+static Dictionary<string, object?> NormalizeArguments(Dictionary<string, object?>? arguments)
+{
+    if (arguments is null)
+    {
+        return [];
+    }
+
+    var normalized = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+    foreach (var pair in arguments)
+    {
+        normalized[pair.Key] = NormalizeJsonValue(pair.Value);
+    }
+
+    return normalized;
+}
+
+static object? NormalizeJsonValue(object? value)
+{
+    if (value is JsonElement element)
+    {
+        return element.ValueKind switch
+        {
+            JsonValueKind.Object => element.EnumerateObject()
+                .ToDictionary(property => property.Name, property => NormalizeJsonValue(property.Value), StringComparer.OrdinalIgnoreCase),
+            JsonValueKind.Array => element.EnumerateArray().Select(item => NormalizeJsonValue(item)).ToArray(),
+            JsonValueKind.String => element.GetString(),
+            JsonValueKind.Number => element.TryGetInt64(out var longValue) ? longValue : element.GetDouble(),
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            JsonValueKind.Null or JsonValueKind.Undefined => null,
+            _ => element.ToString()
+        };
+    }
+
+    return value;
+}
+
+async Task<PlanExecutionResult> ExecutePlanAsync(
+    McpClient client,
+    IReadOnlyList<McpToolDescriptor> tools,
+    ExecutionPlan plan,
+    string? slot,
+    CancellationToken cancellationToken)
+{
+    if (plan.Operations.Count == 0)
+    {
+        return PlanExecutionResult.Fail("No executable Rhino MCP operations were found.", [], false);
+    }
+
+    var executed = new List<string>();
+    var logs = new List<ToolCallLog>();
+    var safetyBlocked = false;
+
+    foreach (var operation in plan.Operations.Take(6))
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(operation.Tool))
+        {
+            continue;
+        }
+
+        var execution = await ExecuteToolCallAsync(client, tools, operation.Tool, operation.Arguments ?? [], slot, cancellationToken);
+        logs.Add(execution.Log);
+        AddRecentToolCall(execution.Log);
+        safetyBlocked |= execution.SafetyBlocked;
+
+        if (!execution.Ok)
+        {
+            return new PlanExecutionResult(false, $"{operation.Tool} failed: {execution.ModelContent}", logs.Count > 1, logs, safetyBlocked);
+        }
+
+        executed.Add(string.Join(
+            "\n",
+            $"Called `{operation.Tool}`.",
+            string.IsNullOrWhiteSpace(operation.Note) ? "" : $"Note: {operation.Note}",
+            $"Result: {SummarizeBody(execution.ModelContent)}"));
+    }
+
+    var reply = string.Join(
+        "\n\n",
+        $"Executed: {plan.Summary}",
+        string.Join("\n\n", executed),
+        $"Safety: {plan.SafetyNote}");
+
+    return new PlanExecutionResult(true, reply, logs.Count > 0, logs, safetyBlocked);
+}
+
+static async Task<ToolExecutionResult> ExecuteToolCallAsync(
+    McpClient client,
+    IReadOnlyList<McpToolDescriptor> tools,
+    string toolName,
+    IReadOnlyDictionary<string, object?> arguments,
+    string? slot,
+    CancellationToken cancellationToken)
+{
+    var tool = tools.FirstOrDefault(candidate => string.Equals(candidate.Name, toolName, StringComparison.OrdinalIgnoreCase));
+    if (tool is null)
+    {
+        var log = new ToolCallLog(toolName, "{}", "failed", "Tool is not exposed by the current Rhino MCP server.", DateTimeOffset.Now);
+        return new ToolExecutionResult(false, "Tool is not exposed by the current Rhino MCP server.", log, false);
+    }
+
+    var normalized = new Dictionary<string, object?>(NormalizeArguments(new Dictionary<string, object?>(arguments, StringComparer.OrdinalIgnoreCase)), StringComparer.OrdinalIgnoreCase);
+    if (!string.IsNullOrWhiteSpace(slot) &&
+        !normalized.ContainsKey("slot") &&
+        !string.Equals(toolName, "list_slots", StringComparison.OrdinalIgnoreCase) &&
+        !string.Equals(toolName, "spawn_slot", StringComparison.OrdinalIgnoreCase))
+    {
+        normalized["slot"] = slot;
+    }
+
+    var operation = new ExecutionOperation { Tool = tool.Name, Arguments = normalized };
+    var safety = ValidateMcpOperation(operation);
+    if (!safety.Ok)
+    {
+        var args = JsonSerializer.Serialize(normalized, CreateJsonOptions());
+        var log = new ToolCallLog(tool.Name, SummarizeBody(args), "blocked", safety.Message, DateTimeOffset.Now);
+        return new ToolExecutionResult(false, safety.Message, log, true);
+    }
+
+    try
+    {
+        var raw = await CallRhinoMcpToolAsync(client, tool.Name, normalized, cancellationToken);
+        var parsed = ParseRhinoToolResult(raw);
+        var args = JsonSerializer.Serialize(normalized, CreateJsonOptions());
+        if (!parsed.Ok)
+        {
+            var log = new ToolCallLog(tool.Name, SummarizeBody(args), "failed", parsed.ErrorMessage, DateTimeOffset.Now);
+            return new ToolExecutionResult(false, parsed.ErrorMessage, log, false);
+        }
+
+        var error = ExtractJsonStringProperty(parsed.PayloadJson, "error");
+        if (!string.IsNullOrWhiteSpace(error))
+        {
+            var log = new ToolCallLog(tool.Name, SummarizeBody(args), "failed", error, DateTimeOffset.Now);
+            return new ToolExecutionResult(false, error, log, false);
+        }
+
+        var logOk = new ToolCallLog(tool.Name, SummarizeBody(args), "ok", SummarizeBody(parsed.PayloadJson), DateTimeOffset.Now);
+        return new ToolExecutionResult(true, parsed.PayloadJson, logOk, false);
+    }
+    catch (Exception ex)
+    {
+        var args = JsonSerializer.Serialize(normalized, CreateJsonOptions());
+        var log = new ToolCallLog(tool.Name, SummarizeBody(args), "failed", ex.Message, DateTimeOffset.Now);
+        return new ToolExecutionResult(false, ex.Message, log, false);
+    }
+}
+
 static async Task<OperationExecutionResult> EnsureRhinoReadyAsync(
-    string routerPath,
-    RouterEnvironment routerEnvironment,
+    McpClient client,
+    IReadOnlyList<McpToolDescriptor> tools,
+    string? slot,
     CancellationToken cancellationToken)
 {
-    var raw = await CallRhinoMcpToolAsync(
-        routerPath,
-        routerEnvironment,
-        "list_objects",
-        new Dictionary<string, object?> { ["limit"] = 5 },
-        cancellationToken);
+    if (!HasTool(tools, "list_objects"))
+    {
+        return OperationExecutionResult.Success("Rhino MCP is connected. list_objects is not exposed, so document readiness was not verified.");
+    }
 
+    var args = new Dictionary<string, object?> { ["limit"] = 5 };
+    if (!string.IsNullOrWhiteSpace(slot))
+    {
+        args["slot"] = slot;
+    }
+
+    var raw = await CallRhinoMcpToolAsync(client, "list_objects", args, cancellationToken);
     var parsed = ParseRhinoToolResult(raw);
     if (!parsed.Ok)
     {
-        return OperationExecutionResult.Fail($"Rhino MCP 可达，但还不能操作 Rhino：{parsed.ErrorMessage}");
+        return OperationExecutionResult.Fail($"Rhino MCP is reachable, but Rhino document access failed: {parsed.ErrorMessage}");
     }
 
-    var autoSlot = parsed.AutoSpawnedSlotId is null ? "" : $" 自动接入 Rhino slot：{parsed.AutoSpawnedSlotId}。";
-    return OperationExecutionResult.Success($"Rhino MCP 已可操作。{autoSlot}list_objects 返回：\n```json\n{PrettyJson(parsed.PayloadJson)}\n```");
+    return OperationExecutionResult.Success($"Rhino MCP can operate the document. list_objects returned:\n```json\n{PrettyJson(parsed.PayloadJson)}\n```");
 }
 
-static async Task<OperationExecutionResult> ExecuteOperationAsync(
-    string routerPath,
-    RouterEnvironment routerEnvironment,
-    ExecutionOperation operation,
+async Task<string?> EnsureRhinoSlotAsync(
+    McpClient client,
+    IReadOnlyList<McpToolDescriptor> tools,
     CancellationToken cancellationToken)
 {
-    if (!string.Equals(operation.Type, "create_box", StringComparison.OrdinalIgnoreCase))
+    if (!HasTool(tools, "list_slots"))
     {
-        return OperationExecutionResult.Fail($"暂不支持操作类型：{operation.Type}");
+        UpdateSlotStatus("slot tools unavailable");
+        return null;
     }
 
-    if (operation.Dimensions is not { } dimensions)
+    var listRaw = await CallRhinoMcpToolAsync(client, "list_slots", new Dictionary<string, object?>(), cancellationToken);
+    var listResult = ParseRhinoToolResult(listRaw);
+    if (listResult.Ok)
     {
-        return OperationExecutionResult.Fail("create_box 缺少 dimensions。");
+        var existing = ExtractFirstSlotId(listResult.PayloadJson);
+        if (!string.IsNullOrWhiteSpace(existing))
+        {
+            UpdateSlotStatus($"connected: {existing}");
+            return existing;
+        }
     }
 
-    var script = BuildCreateBoxPython(operation.Name, operation.Layer ?? "AI_Test", dimensions);
-    var raw = await CallRhinoMcpToolAsync(
-        routerPath,
-        routerEnvironment,
+    if (!HasTool(tools, "spawn_slot"))
+    {
+        UpdateSlotStatus("no slot and spawn_slot unavailable");
+        return null;
+    }
+
+    var spawnRaw = await CallRhinoMcpToolAsync(client, "spawn_slot", new Dictionary<string, object?> { ["version"] = "8" }, cancellationToken);
+    var spawnResult = ParseRhinoToolResult(spawnRaw);
+    if (!spawnResult.Ok)
+    {
+        UpdateSlotStatus($"spawn failed: {spawnResult.ErrorMessage}");
+        return null;
+    }
+
+    var spawned = ExtractFirstSlotId(spawnResult.PayloadJson);
+    UpdateSlotStatus(string.IsNullOrWhiteSpace(spawned) ? "spawned slot" : $"spawned: {spawned}");
+    return spawned;
+}
+
+static string? ExtractFirstSlotId(string payloadJson)
+{
+    try
+    {
+        using var document = JsonDocument.Parse(payloadJson);
+        var root = document.RootElement;
+        if (root.ValueKind == JsonValueKind.Array && root.GetArrayLength() > 0)
+        {
+            return ReadSlotId(root[0]);
+        }
+
+        if (root.ValueKind == JsonValueKind.Object)
+        {
+            if (root.TryGetProperty("slots", out var slots) && slots.ValueKind == JsonValueKind.Array && slots.GetArrayLength() > 0)
+            {
+                return ReadSlotId(slots[0]);
+            }
+
+            return ReadSlotId(root);
+        }
+    }
+    catch
+    {
+        return null;
+    }
+
+    return null;
+}
+
+static string? ReadSlotId(JsonElement element)
+{
+    foreach (var name in new[] { "slotId", "slot", "id", "name" })
+    {
+        if (element.TryGetProperty(name, out var property) && property.ValueKind == JsonValueKind.String)
+        {
+            return property.GetString();
+        }
+    }
+
+    return null;
+}
+
+static OperationExecutionResult ValidateMcpOperation(ExecutionOperation operation)
+{
+    var tool = operation.Tool ?? "";
+    var blockedTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "open_doc",
+        "save_doc",
+        "close_doc",
+        "close_slot"
+    };
+
+    if (blockedTools.Contains(tool))
+    {
+        return OperationExecutionResult.Fail($"Blocked `{tool}` because it can open, save, close, or terminate documents/sessions.");
+    }
+
+    var guardedTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
         "run_python",
-        new Dictionary<string, object?> { ["script"] = script },
-        cancellationToken);
+        "run_csharp",
+        "run_command"
+    };
 
-    var parsed = ParseRhinoToolResult(raw);
-    if (!parsed.Ok)
+    if (guardedTools.Contains(tool))
     {
-        return OperationExecutionResult.Fail($"run_python 执行失败：{parsed.ErrorMessage}");
+        foreach (var text in EnumerateArgumentStrings(operation.Arguments ?? []))
+        {
+            var issue = FindBlockedScriptRisk(text);
+            if (issue is not null)
+            {
+                return OperationExecutionResult.Fail($"{issue}. Please operate only the current Rhino document.");
+            }
+        }
     }
 
-    var stdout = ExtractJsonStringProperty(parsed.PayloadJson, "stdout");
-    var error = ExtractJsonStringProperty(parsed.PayloadJson, "error");
-    if (!string.IsNullOrWhiteSpace(error))
-    {
-        return OperationExecutionResult.Fail($"Rhino Python 报错：\n```text\n{error}\n```");
-    }
-
-    var verifyRaw = await CallRhinoMcpToolAsync(
-        routerPath,
-        routerEnvironment,
-        "list_objects",
-        new Dictionary<string, object?> { ["names"] = new[] { operation.Name }, ["limit"] = 10 },
-        cancellationToken);
-    var verify = ParseRhinoToolResult(verifyRaw);
-
-    var message = string.Join(
-        Environment.NewLine,
-        $"已在 Rhino 中创建对象 `{operation.Name}`。",
-        $"尺寸：{dimensions.X:g}m x {dimensions.Y:g}m x {dimensions.Z:g}m。",
-        $"图层：{operation.Layer ?? "AI_Test"}。",
-        "",
-        "执行脚本：",
-        $"```python\n{script}\n```",
-        "",
-        "Rhino 返回：",
-        $"```json\n{PrettyJson(stdout)}\n```",
-        "",
-        verify.Ok
-            ? $"验证结果：\n```json\n{PrettyJson(verify.PayloadJson)}\n```"
-            : $"验证失败：{verify.ErrorMessage}");
-
-    return OperationExecutionResult.Success(message);
+    return OperationExecutionResult.Success("");
 }
 
-static string BuildCreateBoxPython(string name, string layer, BoxDimensions dimensions)
+static IEnumerable<string> EnumerateArgumentStrings(object? value)
 {
-    static string D(double value) => value.ToString("G17", CultureInfo.InvariantCulture);
+    switch (value)
+    {
+        case null:
+            yield break;
+        case string text:
+            yield return text;
+            yield break;
+        case JsonElement element:
+            if (element.ValueKind == JsonValueKind.String)
+            {
+                yield return element.GetString() ?? "";
+            }
+            else if (element.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var property in element.EnumerateObject())
+                {
+                    foreach (var nested in EnumerateArgumentStrings(property.Value))
+                    {
+                        yield return nested;
+                    }
+                }
+            }
+            else if (element.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in element.EnumerateArray())
+                {
+                    foreach (var nested in EnumerateArgumentStrings(item))
+                    {
+                        yield return nested;
+                    }
+                }
+            }
+            yield break;
+        case IDictionary<string, object?> dictionary:
+            foreach (var pair in dictionary)
+            {
+                foreach (var nested in EnumerateArgumentStrings(pair.Value))
+                {
+                    yield return nested;
+                }
+            }
+            yield break;
+        case System.Collections.IEnumerable enumerable when value is not string:
+            foreach (var item in enumerable)
+            {
+                foreach (var nested in EnumerateArgumentStrings(item))
+                {
+                    yield return nested;
+                }
+            }
+            yield break;
+    }
+}
 
+static string? FindBlockedScriptRisk(string text)
+{
+    var checks = new (string Pattern, string Message)[]
+    {
+        (@"\b(open|file|remove|unlink|rmdir|mkdir|makedirs|rename|replace)\s*\(", "Script contains file read/write/delete calls"),
+        (@"\b(os|System\.IO|File|Directory|Path|shutil)\s*\.", "Script contains file-system access"),
+        (@"\b(requests|urllib|socket|httpx|WebClient|HttpClient)\b", "Script contains network access"),
+        (@"\b(environ|GetEnvironmentVariable|getenv)\b", "Script contains environment-variable access"),
+        (@"\b(subprocess|Popen|Process\.Start|os\.system|Start-Process|cmd\.exe|powershell)\b", "Script contains external process or shell access"),
+        (@"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^""'\s]+", "Script contains a local absolute path"),
+        (@"\\\\[^""'\s]+", "Script contains a UNC network path"),
+        (@"https?://", "Script contains a network URL")
+    };
+
+    foreach (var check in checks)
+    {
+        if (Regex.IsMatch(text, check.Pattern, RegexOptions.IgnoreCase))
+        {
+            return check.Message;
+        }
+    }
+
+    return null;
+}
+
+static string BuildScaleSelectionPython(double factor)
+{
     return string.Join("\n",
         "import json",
-        "import System.Drawing",
         "import Rhino",
-        "from Rhino.Geometry import Box, Interval, Plane",
+        "from Rhino.Geometry import BoundingBox, Transform",
         "",
         "doc = __rhino_doc__",
-        $"name = {JsonSerializer.Serialize(name)}",
-        $"layer_name = {JsonSerializer.Serialize(layer)}",
-        $"x = {D(dimensions.X)}",
-        $"y = {D(dimensions.Y)}",
-        $"z = {D(dimensions.Z)}",
-        "",
-        "layer_index = doc.Layers.FindByFullPath(layer_name, -1)",
-        "if layer_index < 0:",
-        "    layer_index = doc.Layers.Add(layer_name, System.Drawing.Color.FromArgb(47, 113, 204))",
-        "",
-        "box = Box(Plane.WorldXY, Interval(0, x), Interval(0, y), Interval(0, z))",
-        "attrs = Rhino.DocObjects.ObjectAttributes()",
-        "attrs.Name = name",
-        "attrs.LayerIndex = layer_index",
-        "object_id = doc.Objects.AddBrep(box.ToBrep(), attrs)",
-        "doc.Views.Redraw()",
-        "",
-        "print(json.dumps({",
-        "    'created': True,",
-        "    'id': str(object_id),",
-        "    'name': name,",
-        "    'layer': layer_name,",
-        "    'dimensions': {'x': x, 'y': y, 'z': z}",
-        "}, ensure_ascii=False))");
+        $"factor = {ToPythonDouble(factor)}",
+        "selected = list(doc.Objects.GetSelectedObjects(False, False))",
+        "if not selected:",
+        "    print(json.dumps({'scaled': False, 'error': 'No objects are selected.'}, ensure_ascii=False))",
+        "else:",
+        "    bbox = BoundingBox.Empty",
+        "    ids = []",
+        "    for obj in selected:",
+        "        ids.append(str(obj.Id))",
+        "        bbox.Union(obj.Geometry.GetBoundingBox(True))",
+        "    center = bbox.Center",
+        "    xform = Transform.Scale(center, factor)",
+        "    count = 0",
+        "    for obj in selected:",
+        "        if doc.Objects.Transform(obj.Id, xform, True):",
+        "            count += 1",
+        "    doc.Views.Redraw()",
+        "    print(json.dumps({'scaled': True, 'factor': factor, 'count': count, 'ids': ids}, ensure_ascii=False))");
 }
+
+static string ToPythonDouble(double value) =>
+    value.ToString("G17", System.Globalization.CultureInfo.InvariantCulture);
+
+static async Task<List<McpToolDescriptor>> DiscoverRhinoToolsAsync(McpClient client, CancellationToken cancellationToken)
+{
+    var tools = await client.ListToolsAsync(cancellationToken: cancellationToken);
+    return tools
+        .Select(tool => new McpToolDescriptor(
+            Name: tool.Name,
+            Description: tool.Description ?? "",
+            InputSchemaJson: NormalizeSchemaJson(JsonSerializer.Serialize(tool.ProtocolTool.InputSchema, CreateJsonOptions()))))
+        .OrderBy(tool => tool.Name, StringComparer.OrdinalIgnoreCase)
+        .ToList();
+}
+
+static bool HasTool(IReadOnlyList<McpToolDescriptor> tools, string name) =>
+    tools.Any(tool => string.Equals(tool.Name, name, StringComparison.OrdinalIgnoreCase));
 
 static RhinoToolResult ParseRhinoToolResult(string raw)
 {
@@ -557,7 +1223,8 @@ static RhinoToolResult ParseRhinoToolResult(string raw)
         using var document = JsonDocument.Parse(text);
         var root = document.RootElement;
 
-        if (root.TryGetProperty("error", out var errorElement) && errorElement.ValueKind is not JsonValueKind.Null and not JsonValueKind.Undefined)
+        if (root.TryGetProperty("error", out var errorElement) &&
+            errorElement.ValueKind is not JsonValueKind.Null and not JsonValueKind.Undefined)
         {
             var code = ReadStringProperty(errorElement, "code");
             var message = ReadStringProperty(errorElement, "message");
@@ -566,7 +1233,7 @@ static RhinoToolResult ParseRhinoToolResult(string raw)
 
         var payloadJson = root.TryGetProperty("payload", out var payload)
             ? payload.GetRawText()
-            : "{}";
+            : root.GetRawText();
 
         string? autoSlotId = null;
         if (root.TryGetProperty("autoSpawnedSlot", out var slot) && slot.ValueKind == JsonValueKind.Object)
@@ -578,7 +1245,7 @@ static RhinoToolResult ParseRhinoToolResult(string raw)
     }
     catch (Exception ex)
     {
-        return RhinoToolResult.Fail($"无法解析 Rhino MCP 返回：{ex.Message}", raw, null);
+        return RhinoToolResult.Fail($"Could not parse Rhino MCP result: {ex.Message}", raw, null);
     }
 }
 
@@ -648,12 +1315,72 @@ static string? ExtractJsonStringProperty(string json, string propertyName)
     }
 }
 
-static string ReadStringProperty(JsonElement element, string propertyName)
-{
-    return element.TryGetProperty(propertyName, out var value) && value.ValueKind == JsonValueKind.String
+static string ReadStringProperty(JsonElement element, string propertyName) =>
+    element.TryGetProperty(propertyName, out var value) && value.ValueKind == JsonValueKind.String
         ? value.GetString() ?? ""
         : "";
+
+static JsonElement ParseJsonElementOrDefault(string json, string fallbackJson)
+{
+    try
+    {
+        return JsonDocument.Parse(string.IsNullOrWhiteSpace(json) ? fallbackJson : json).RootElement.Clone();
+    }
+    catch
+    {
+        return JsonDocument.Parse(fallbackJson).RootElement.Clone();
+    }
 }
+
+static string NormalizeSchemaJson(string? schemaJson)
+{
+    if (string.IsNullOrWhiteSpace(schemaJson) || schemaJson == "null")
+    {
+        return DefaultObjectSchema();
+    }
+
+    try
+    {
+        using var document = JsonDocument.Parse(schemaJson);
+        if (document.RootElement.ValueKind == JsonValueKind.Object)
+        {
+            return document.RootElement.GetRawText();
+        }
+    }
+    catch
+    {
+        // Use the default schema below.
+    }
+
+    return DefaultObjectSchema();
+}
+
+static string DefaultObjectSchema() => "{\"type\":\"object\",\"properties\":{}}";
+
+static Dictionary<string, object?> ParseToolArguments(string argumentsJson)
+{
+    if (string.IsNullOrWhiteSpace(argumentsJson))
+    {
+        return [];
+    }
+
+    try
+    {
+        var parsed = JsonSerializer.Deserialize<Dictionary<string, object?>>(argumentsJson, CreateJsonOptions());
+        return NormalizeArguments(parsed);
+    }
+    catch
+    {
+        return [];
+    }
+}
+
+static JsonSerializerOptions CreateJsonOptions() =>
+    new(JsonSerializerDefaults.Web)
+    {
+        PropertyNameCaseInsensitive = true,
+        WriteIndented = false
+    };
 
 static async Task<ModelCallResult> SendChatAsync(
     HttpClient httpClient,
@@ -664,34 +1391,41 @@ static async Task<ModelCallResult> SendChatAsync(
 {
     try
     {
-        httpClient.Timeout = TimeSpan.FromSeconds(60);
-
         var endpointText = $"{settings.BaseUrl.TrimEnd('/')}/chat/completions";
         if (!Uri.TryCreate(endpointText, UriKind.Absolute, out var endpoint) ||
             (endpoint.Scheme != Uri.UriSchemeHttps && endpoint.Scheme != Uri.UriSchemeHttp))
         {
-            return ModelCallResult.Fail($"Base URL 不合法：{settings.BaseUrl}");
+            return ModelCallResult.Fail($"Base URL is invalid: {settings.BaseUrl}");
+        }
+
+        var apiKey = NormalizeApiKey(settings.ApiKey);
+        var apiKeyIssue = ValidateApiKeyForHeader(apiKey);
+        if (apiKeyIssue is not null)
+        {
+            return ModelCallResult.Fail(apiKeyIssue);
         }
 
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", settings.ApiKey);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
         var payload = new Dictionary<string, object?>
         {
             ["model"] = settings.Model,
             ["messages"] = new[]
             {
-                new { role = "system", content = "你是 Rhino AI Agent 的内部演示助手。回复要简短、清晰、可执行。" },
+                new { role = "system", content = "You are Rhino AI Agent. Reply concisely and use actionable language." },
                 new { role = "user", content = message }
             },
             ["stream"] = false,
             ["max_tokens"] = maxTokens
         };
 
-        request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+        request.Content = new StringContent(JsonSerializer.Serialize(payload, CreateJsonOptions()), Encoding.UTF8, "application/json");
 
-        using var response = await httpClient.SendAsync(request, cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        requestCts.CancelAfter(TimeSpan.FromSeconds(60));
+        using var response = await httpClient.SendAsync(request, requestCts.Token);
+        var body = await response.Content.ReadAsStringAsync(requestCts.Token);
 
         if (!response.IsSuccessStatusCode)
         {
@@ -709,23 +1443,23 @@ static async Task<ModelCallResult> SendChatAsync(
             return ModelCallResult.Success(contentElement.GetString() ?? "");
         }
 
-        return ModelCallResult.Fail($"模型返回格式不符合预期：{SummarizeBody(body)}");
+        return ModelCallResult.Fail($"Unexpected model response: {SummarizeBody(body)}");
     }
     catch (HttpRequestException ex)
     {
-        return ModelCallResult.Fail($"网络或接口连接失败：{ex.Message}");
+        return ModelCallResult.Fail($"Network or API connection failed: {ex.Message}");
     }
     catch (TaskCanceledException)
     {
-        return ModelCallResult.Fail("模型请求超时，请检查网络、base URL 或模型服务状态。");
+        return ModelCallResult.Fail("The model request timed out.");
     }
     catch (JsonException ex)
     {
-        return ModelCallResult.Fail($"模型返回不是有效 JSON：{ex.Message}");
+        return ModelCallResult.Fail($"The model returned invalid JSON: {ex.Message}");
     }
     catch (Exception ex)
     {
-        return ModelCallResult.Fail($"模型请求失败：{ex.Message}");
+        return ModelCallResult.Fail($"The model request failed: {ex.Message}");
     }
 }
 
@@ -733,26 +1467,36 @@ static string FormatModelError(HttpStatusCode statusCode, string body)
 {
     var hint = statusCode switch
     {
-        HttpStatusCode.BadRequest => "请求格式不对，请检查请求体。",
-        HttpStatusCode.Unauthorized => "API key 不正确或未生效。",
-        HttpStatusCode.PaymentRequired => "账号余额不足，请检查 DeepSeek 账户余额。",
-        (HttpStatusCode)422 => "参数不合法，请重点检查模型名、base URL 和 thinking 设置。",
-        (HttpStatusCode)429 => "请求太频繁，请稍后重试。",
-        HttpStatusCode.InternalServerError or HttpStatusCode.ServiceUnavailable => "DeepSeek 服务端暂时不可用，请稍后重试。",
-        _ => "接口返回错误。"
+        HttpStatusCode.BadRequest => "Request format is invalid.",
+        HttpStatusCode.Unauthorized => "API key is invalid or not active.",
+        HttpStatusCode.PaymentRequired => "Account balance may be insufficient.",
+        (HttpStatusCode)422 => "Model name or request parameters may be invalid.",
+        (HttpStatusCode)429 => "Rate limit reached.",
+        HttpStatusCode.InternalServerError or HttpStatusCode.ServiceUnavailable => "Model service is temporarily unavailable.",
+        _ => "The API returned an error."
     };
 
-    return $"模型请求失败：HTTP {(int)statusCode}。{hint} 服务返回：{SummarizeBody(body)}";
+    return $"Model request failed: HTTP {(int)statusCode}. {hint} Service response: {SummarizeBody(body)}";
 }
 
 static string SummarizeBody(string body)
 {
     if (string.IsNullOrWhiteSpace(body))
     {
-        return "响应为空。";
+        return "";
     }
 
-    return body.Length <= 500 ? body : $"{body[..500]}...";
+    return body.Length <= 700 ? body : $"{body[..700]}...";
+}
+
+static string FormatToolCalls(IReadOnlyList<ToolCallLog> calls)
+{
+    if (calls.Count == 0)
+    {
+        return "No tools were called.";
+    }
+
+    return string.Join("\n", calls.Select(call => $"- {call.Tool}: {call.Status} - {call.ResultSummary}"));
 }
 
 static string? FindRhinoMcpRouter()
@@ -771,11 +1515,9 @@ static string? FindRhinoMcpRouter()
         .FirstOrDefault(File.Exists);
 }
 
-static async Task<string> CallRhinoMcpToolAsync(
+static async Task<McpClient> CreateRhinoMcpClientAsync(
     string routerPath,
     RouterEnvironment routerEnvironment,
-    string toolName,
-    IReadOnlyDictionary<string, object?> arguments,
     CancellationToken cancellationToken)
 {
     var transportOptions = new StdioClientTransportOptions
@@ -793,17 +1535,24 @@ static async Task<string> CallRhinoMcpToolAsync(
         ClientInfo = new Implementation
         {
             Name = "rhino-ai-agent-runtime",
-            Version = "0.1.0"
+            Version = "0.2.0"
         }
     };
 
     var transport = new StdioClientTransport(transportOptions, loggerFactory: null);
-    await using var client = await McpClient.CreateAsync(
+    return await McpClient.CreateAsync(
         transport,
         clientOptions,
         loggerFactory: null,
         cancellationToken);
+}
 
+static async Task<string> CallRhinoMcpToolAsync(
+    McpClient client,
+    string toolName,
+    IReadOnlyDictionary<string, object?> arguments,
+    CancellationToken cancellationToken)
+{
     var result = await client.CallToolAsync(
         toolName,
         arguments,
@@ -831,7 +1580,10 @@ static RouterEnvironment CreateRouterEnvironment()
         return new RouterEnvironment(null, null);
     }
 
-    var fallbackRoot = Path.Combine(Path.GetTempPath(), "RhinoAiAgent", "rhino-mcp-home");
+    var fallbackRoot = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "RhinoAiAgent",
+        "rhino-mcp-home");
     Directory.CreateDirectory(fallbackRoot);
 
     return new RouterEnvironment(
@@ -868,6 +1620,35 @@ static bool CanUseRouterStateDirectory(string baseDir)
     }
 }
 
+void UpdateToolDiagnostics(string routerPath, IReadOnlyList<McpToolDescriptor> tools)
+{
+    lock (diagnosticsLock)
+    {
+        lastRouterPath = routerPath;
+        lastTools = tools.ToList();
+    }
+}
+
+void UpdateSlotStatus(string status)
+{
+    lock (diagnosticsLock)
+    {
+        lastSlotStatus = status;
+    }
+}
+
+void AddRecentToolCall(ToolCallLog log)
+{
+    lock (diagnosticsLock)
+    {
+        recentToolCalls.Add(log);
+        if (recentToolCalls.Count > 40)
+        {
+            recentToolCalls.RemoveRange(0, recentToolCalls.Count - 40);
+        }
+    }
+}
+
 static string MaskSecret(string? value)
 {
     if (string.IsNullOrWhiteSpace(value))
@@ -876,19 +1657,75 @@ static string MaskSecret(string? value)
     }
 
     var trimmed = value.Trim();
-    if (trimmed.Length <= 8)
+    return trimmed.Length <= 8 ? "****" : $"{trimmed[..4]}...{trimmed[^4..]}";
+}
+
+static string NormalizeApiKey(string? value)
+{
+    if (string.IsNullOrWhiteSpace(value))
     {
-        return "****";
+        return "";
     }
 
-    return $"{trimmed[..4]}...{trimmed[^4..]}";
+    var cleaned = value
+        .Replace("\u200b", "")
+        .Replace("\u200c", "")
+        .Replace("\u200d", "")
+        .Replace("\ufeff", "")
+        .Replace("\u00a0", " ")
+        .Replace("\u3000", " ")
+        .Trim();
+
+    if (cleaned.StartsWith("Authorization:", StringComparison.OrdinalIgnoreCase))
+    {
+        cleaned = cleaned["Authorization:".Length..].Trim();
+    }
+
+    if (cleaned.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+    {
+        cleaned = cleaned["Bearer ".Length..].Trim();
+    }
+
+    cleaned = cleaned.Trim('"', '\'');
+    return Regex.Replace(cleaned, @"\s+", "");
+}
+
+static string? ValidateApiKeyForHeader(string apiKey)
+{
+    if (string.IsNullOrWhiteSpace(apiKey))
+    {
+        return "Please enter an API key first.";
+    }
+
+    if (apiKey.Any(ch => ch > 0x7f || char.IsControl(ch)))
+    {
+        return "API key contains non-ASCII or invisible characters. Paste only the raw key, for example sk-..., without Chinese text, full-width spaces, or comments.";
+    }
+
+    return null;
 }
 
 internal sealed record HealthResponse(
     string Status,
     string Service,
     string Version,
+    string BuildMarker,
+    bool CanExecute,
+    string ExecutionMode,
+    bool SupportsCancel,
+    bool IsExecuting,
+    string RouterPath,
+    string SlotStatus,
+    int ToolCount,
+    string[] AvailableTools,
+    ToolCallLog[] RecentToolCalls,
     DateTimeOffset TimeUtc);
+
+internal sealed record ToolsResponse(
+    bool Ok,
+    string Message,
+    string RouterPath,
+    IReadOnlyList<McpToolDescriptor> Tools);
 
 internal sealed record ModelSettingsRequest(
     string? Provider,
@@ -922,6 +1759,122 @@ internal sealed record ChatRequest(
 internal sealed record ChatResponse(
     string Reply,
     bool RequiresConfirmation);
+
+internal sealed record ExecuteResponse(
+    bool Ok,
+    string Reply,
+    bool Executed,
+    IReadOnlyList<ToolCallLog>? ToolCalls = null,
+    bool SafetyBlocked = false);
+
+internal sealed record PlanBuildResult(
+    bool Ok,
+    string Message,
+    ExecutionPlan? Plan,
+    string PlanJson);
+
+internal sealed record ExecutionPlan(
+    string Summary,
+    bool RequiresConfirmation,
+    List<ExecutionOperation> Operations,
+    string SafetyNote);
+
+internal sealed record ExecutionOperation
+{
+    public string? Tool { get; init; }
+
+    public string? Note { get; init; }
+
+    public Dictionary<string, object?>? Arguments { get; init; }
+
+    public string? Type { get; init; }
+
+}
+
+internal sealed record McpToolDescriptor(
+    string Name,
+    string Description,
+    string InputSchemaJson);
+
+internal sealed record ModelToolCall(
+    string Id,
+    string Name,
+    Dictionary<string, object?> Arguments);
+
+internal sealed record ToolCallLog(
+    string Tool,
+    string ArgumentsSummary,
+    string Status,
+    string ResultSummary,
+    DateTimeOffset Time);
+
+internal sealed record ToolExecutionResult(
+    bool Ok,
+    string ModelContent,
+    ToolCallLog Log,
+    bool SafetyBlocked);
+
+internal sealed record ToolChatResult(
+    bool Ok,
+    string Message,
+    IReadOnlyList<ModelToolCall> ToolCalls,
+    JsonElement? RawToolCalls)
+{
+    public static ToolChatResult Success(string message, IReadOnlyList<ModelToolCall> toolCalls, JsonElement? rawToolCalls) =>
+        new(true, message, toolCalls, rawToolCalls);
+
+    public static ToolChatResult Fail(string message) => new(false, message, [], null);
+}
+
+internal sealed record AgentExecutionResult(
+    bool Ok,
+    string Message,
+    IReadOnlyList<ToolCallLog> ToolCalls,
+    bool SafetyBlocked,
+    bool CanFallback)
+{
+    public static AgentExecutionResult Success(string message, IReadOnlyList<ToolCallLog> toolCalls, bool safetyBlocked) =>
+        new(true, message, toolCalls, safetyBlocked, false);
+
+    public static AgentExecutionResult Fail(string message, bool canFallback) =>
+        new(false, message, [], false, canFallback);
+
+    public static AgentExecutionResult Fail(string message, IReadOnlyList<ToolCallLog> toolCalls, bool safetyBlocked, bool canFallback) =>
+        new(false, message, toolCalls, safetyBlocked, canFallback);
+}
+
+internal sealed record PlanExecutionResult(
+    bool Ok,
+    string Message,
+    bool Executed,
+    IReadOnlyList<ToolCallLog> ToolCalls,
+    bool SafetyBlocked)
+{
+    public static PlanExecutionResult Fail(string message, IReadOnlyList<ToolCallLog> toolCalls, bool safetyBlocked) =>
+        new(false, message, toolCalls.Count > 0, toolCalls, safetyBlocked);
+}
+
+internal sealed record OperationExecutionResult(
+    bool Ok,
+    string Message)
+{
+    public static OperationExecutionResult Success(string message) => new(true, message);
+
+    public static OperationExecutionResult Fail(string message) => new(false, message);
+}
+
+internal sealed record RhinoToolResult(
+    bool Ok,
+    string PayloadJson,
+    string? AutoSpawnedSlotId,
+    string ErrorMessage)
+{
+    public static RhinoToolResult Success(string payloadJson, string? autoSpawnedSlotId) =>
+        new(true, payloadJson, autoSpawnedSlotId, "");
+
+    public static RhinoToolResult Fail(string errorMessage, string payloadJson, string? autoSpawnedSlotId) =>
+        new(false, payloadJson, autoSpawnedSlotId, errorMessage);
+}
 
 internal sealed record ModelCallResult(
     bool Ok,

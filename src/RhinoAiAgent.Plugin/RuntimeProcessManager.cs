@@ -2,20 +2,35 @@ using Rhino;
 using System.Diagnostics;
 using System.Net.Http;
 using System.Reflection;
+using System.Text.Json;
 
 namespace RhinoAiAgent.Plugin;
 
 internal static class RuntimeProcessManager
 {
     private const string HealthUrl = "http://127.0.0.1:37892/health";
+    private const string RequiredBuildMarker = "phase2-no-create-box-template-v2";
     private static Process? _runtimeProcess;
+
+    private enum RuntimeHealth
+    {
+        Healthy,
+        NotRunning,
+        Incompatible
+    }
 
     public static void EnsureRunning()
     {
-        if (IsRuntimeHealthy())
+        var health = GetRuntimeHealth();
+        if (health == RuntimeHealth.Healthy)
         {
             RhinoApp.WriteLine("Rhino AI Agent runtime is already running.");
             return;
+        }
+
+        if (health == RuntimeHealth.Incompatible)
+        {
+            StopExistingRuntimeProcesses();
         }
 
         var startInfo = CreateRuntimeStartInfo();
@@ -45,17 +60,44 @@ internal static class RuntimeProcessManager
         }
     }
 
-    private static bool IsRuntimeHealthy()
+    private static RuntimeHealth GetRuntimeHealth()
     {
         try
         {
             using var httpClient = new HttpClient { Timeout = TimeSpan.FromMilliseconds(600) };
             using var response = httpClient.GetAsync(HealthUrl).GetAwaiter().GetResult();
-            return response.IsSuccessStatusCode;
+            if (!response.IsSuccessStatusCode)
+            {
+                return RuntimeHealth.NotRunning;
+            }
+
+            var body = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            using var document = JsonDocument.Parse(body);
+            var hasMcpOpenMode =
+                document.RootElement.TryGetProperty("executionMode", out var executionMode) &&
+                executionMode.ValueKind == JsonValueKind.String &&
+                string.Equals(executionMode.GetString(), "mcp-tool-agent", StringComparison.OrdinalIgnoreCase);
+
+            var supportsCancel =
+                document.RootElement.TryGetProperty("supportsCancel", out var cancel) &&
+                cancel.ValueKind == JsonValueKind.True;
+
+            var hasRequiredBuild =
+                document.RootElement.TryGetProperty("buildMarker", out var buildMarker) &&
+                buildMarker.ValueKind == JsonValueKind.String &&
+                string.Equals(buildMarker.GetString(), RequiredBuildMarker, StringComparison.Ordinal);
+
+            if (hasMcpOpenMode && supportsCancel && hasRequiredBuild)
+            {
+                return RuntimeHealth.Healthy;
+            }
+
+            RhinoApp.WriteLine("Rhino AI Agent runtime is running, but it is an older build. Restarting the runtime.");
+            return RuntimeHealth.Incompatible;
         }
         catch
         {
-            return false;
+            return RuntimeHealth.NotRunning;
         }
     }
 
@@ -64,7 +106,7 @@ internal static class RuntimeProcessManager
         var deadline = DateTimeOffset.UtcNow + timeout;
         while (DateTimeOffset.UtcNow < deadline)
         {
-            if (IsRuntimeHealthy())
+            if (GetRuntimeHealth() == RuntimeHealth.Healthy)
             {
                 return true;
             }
@@ -73,6 +115,32 @@ internal static class RuntimeProcessManager
         }
 
         return false;
+    }
+
+    private static void StopExistingRuntimeProcesses()
+    {
+        foreach (var process in Process.GetProcessesByName("RhinoAiAgent.Runtime"))
+        {
+            try
+            {
+                if (process.Id == Environment.ProcessId)
+                {
+                    continue;
+                }
+
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit(3000);
+                RhinoApp.WriteLine($"Stopped old Rhino AI Agent runtime process {process.Id}.");
+            }
+            catch (Exception ex)
+            {
+                RhinoApp.WriteLine($"Could not stop old Rhino AI Agent runtime process {process.Id}: {ex.Message}");
+            }
+            finally
+            {
+                process.Dispose();
+            }
+        }
     }
 
     private static ProcessStartInfo? CreateRuntimeStartInfo()
@@ -124,21 +192,24 @@ internal static class RuntimeProcessManager
     private static string? FindRuntimeExecutablePath()
     {
         var root = FindSolutionRoot();
-        if (root is null)
+        var pluginDirectory = GetPluginDirectory();
+
+        var candidates = new[]
         {
-            return null;
-        }
+            Path.Combine(pluginDirectory, "runtime", "RhinoAiAgent.Runtime.exe"),
+            Path.Combine(pluginDirectory, "RhinoAiAgent.Runtime.exe"),
+            root is null ? "" : Path.Combine(root, ".runtime", "phase2", "RhinoAiAgent.Runtime.exe"),
+            Path.Combine(
+                root ?? "",
+                "src",
+                "RhinoAiAgent.Runtime",
+                "bin",
+                "Debug",
+                "net8.0",
+                "RhinoAiAgent.Runtime.exe")
+        };
 
-        var candidate = Path.Combine(
-            root,
-            "src",
-            "RhinoAiAgent.Runtime",
-            "bin",
-            "Debug",
-            "net8.0",
-            "RhinoAiAgent.Runtime.exe");
-
-        return File.Exists(candidate) ? candidate : null;
+        return candidates.Where(path => !string.IsNullOrWhiteSpace(path)).FirstOrDefault(File.Exists);
     }
 
     private static string? FindRuntimeProjectPath()
@@ -176,8 +247,14 @@ internal static class RuntimeProcessManager
 
     private static string GetLogDirectory()
     {
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(appData))
+        {
+            return Path.Combine(appData, "RhinoAiAgent", "logs");
+        }
+
         var root = FindSolutionRoot() ?? AppContext.BaseDirectory;
-        return Path.Combine(root, ".runtime", "logs");
+        return Path.Combine(root, "logs");
     }
 
     private static void AttachLogging(Process? process)
