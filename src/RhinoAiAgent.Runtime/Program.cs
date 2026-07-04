@@ -2,13 +2,18 @@ using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
+const string DefaultProvider = "deepseek";
 const string DefaultModelBaseUrl = "https://api.deepseek.com";
 const string DefaultModel = "deepseek-v4-pro";
+const string GeminiOpenAiBaseUrl = "https://generativelanguage.googleapis.com/v1beta/openai";
+const string GeminiDefaultModel = "gemini-2.5-flash";
+const string CredentialTargetName = "RhinoAiAgent.ModelApiKey";
 const string ExecutionMode = "mcp-tool-agent";
 const string RuntimeBuildMarker = "phase2-no-create-box-template-v2";
 const int MaxAgentSteps = 6;
@@ -27,11 +32,7 @@ builder.Services.AddHttpClient();
 var app = builder.Build();
 app.UseCors();
 
-var modelSettings = new RuntimeModelSettings(
-    Provider: "deepseek",
-    BaseUrl: DefaultModelBaseUrl,
-    Model: DefaultModel,
-    ApiKey: "");
+var modelSettings = LoadInitialModelSettings();
 
 var executionStateLock = new object();
 CancellationTokenSource? activeExecutionCts = null;
@@ -94,21 +95,40 @@ app.MapGet("/tools", async () =>
     }
 });
 
+app.MapGet("/settings/model", () =>
+{
+    var hasSavedApiKey = HasSavedApiKey();
+    return Results.Json(CreateModelSettingsResponse(modelSettings, hasSavedApiKey));
+});
+
 app.MapPost("/settings/model", (ModelSettingsRequest request) =>
 {
-    modelSettings = modelSettings with
-    {
-        Provider = string.IsNullOrWhiteSpace(request.Provider) ? "deepseek" : request.Provider.Trim(),
-        BaseUrl = string.IsNullOrWhiteSpace(request.BaseUrl) ? DefaultModelBaseUrl : request.BaseUrl.Trim().TrimEnd('/'),
-        Model = string.IsNullOrWhiteSpace(request.Model) ? DefaultModel : request.Model.Trim(),
-        ApiKey = string.IsNullOrWhiteSpace(request.ApiKey) ? modelSettings.ApiKey : NormalizeApiKey(request.ApiKey)
-    };
+    modelSettings = MergeSettings(modelSettings, request);
 
-    return Results.Json(new ModelSettingsResponse(
-        Provider: modelSettings.Provider,
-        BaseUrl: modelSettings.BaseUrl,
-        Model: modelSettings.Model,
-        ApiKeyPreview: MaskSecret(modelSettings.ApiKey)));
+    if (request.ClearSavedApiKey == true)
+    {
+        DeleteSavedApiKey();
+        modelSettings = modelSettings with
+        {
+            ApiKey = string.IsNullOrWhiteSpace(request.ApiKey) ? "" : NormalizeApiKey(request.ApiKey),
+            RememberApiKey = false
+        };
+    }
+    else if (modelSettings.RememberApiKey)
+    {
+        if (!string.IsNullOrWhiteSpace(modelSettings.ApiKey))
+        {
+            WriteSavedApiKey(modelSettings.ApiKey);
+        }
+    }
+    else
+    {
+        DeleteSavedApiKey();
+    }
+
+    SaveModelSettings(modelSettings);
+
+    return Results.Json(CreateModelSettingsResponse(modelSettings, HasSavedApiKey()));
 });
 
 app.MapPost("/test/model", async (ModelSettingsRequest request, IHttpClientFactory httpClientFactory) =>
@@ -140,6 +160,14 @@ app.MapPost("/test/rhino", async () =>
         var tools = await DiscoverRhinoToolsAsync(client, cts.Token);
         UpdateToolDiagnostics(routerPath, tools);
         var slot = await EnsureRhinoSlotAsync(client, tools, cts.Token);
+        if (string.IsNullOrWhiteSpace(slot))
+        {
+            return Results.Json(new TestResponse(
+                false,
+                "Rhino MCP router is available, but no active Rhino MCP slot is connected. Keep the current Rhino open and run MCPStart in that Rhino command line, then click Test Rhino again.\n\nTools: " +
+                string.Join(", ", tools.Select(tool => tool.Name))));
+        }
+
         var readiness = await EnsureRhinoReadyAsync(client, tools, slot, cts.Token);
         return Results.Json(new TestResponse(readiness.Ok, $"{readiness.Message}\n\nTools: {string.Join(", ", tools.Select(tool => tool.Name))}"));
     }
@@ -223,6 +251,14 @@ app.MapPost("/execute", async (ChatRequest request, IHttpClientFactory httpClien
         }
 
         var slot = await EnsureRhinoSlotAsync(client, tools, cancellationToken);
+        if (string.IsNullOrWhiteSpace(slot))
+        {
+            return Results.Json(new ExecuteResponse(
+                false,
+                "Rhino MCP router is available, but no active Rhino MCP slot is connected. Keep the current Rhino open and run MCPStart in that Rhino command line, then send the task again.",
+                false));
+        }
+
         var localPlan = TryBuildLocalExecutionPlan(request.Message);
         if (localPlan is not null)
         {
@@ -340,23 +376,94 @@ app.MapPost("/plan", async (ChatRequest request, IHttpClientFactory httpClientFa
 
 app.Run();
 
-static RuntimeModelSettings MergeSettings(RuntimeModelSettings current, ModelSettingsRequest request) =>
-    current with
-    {
-        Provider = string.IsNullOrWhiteSpace(request.Provider) ? current.Provider : request.Provider.Trim(),
-        BaseUrl = string.IsNullOrWhiteSpace(request.BaseUrl) ? current.BaseUrl : request.BaseUrl.Trim().TrimEnd('/'),
-        Model = string.IsNullOrWhiteSpace(request.Model) ? current.Model : request.Model.Trim(),
-        ApiKey = string.IsNullOrWhiteSpace(request.ApiKey) ? current.ApiKey : NormalizeApiKey(request.ApiKey)
-    };
+static RuntimeModelSettings MergeSettings(RuntimeModelSettings current, ModelSettingsRequest request)
+{
+    var provider = NormalizeProvider(request.Provider, current.Provider);
+    var baseUrl = NormalizeBaseUrl(request.BaseUrl, provider, current.BaseUrl);
+    var model = NormalizeModel(request.Model, provider, current.Model);
+    var rememberApiKey = request.RememberApiKey ?? current.RememberApiKey;
+    var apiKey = ResolveRequestedApiKey(current, provider, baseUrl, model, request.ApiKey);
 
-static RuntimeModelSettings MergeChatSettings(RuntimeModelSettings current, ChatRequest request) =>
-    current with
+    return new RuntimeModelSettings(provider, baseUrl, model, apiKey, rememberApiKey);
+}
+
+static RuntimeModelSettings MergeChatSettings(RuntimeModelSettings current, ChatRequest request)
+{
+    var provider = NormalizeProvider(request.Provider, current.Provider);
+    var baseUrl = NormalizeBaseUrl(request.BaseUrl, provider, current.BaseUrl);
+    var model = NormalizeModel(request.Model, provider, current.Model);
+    var apiKey = ResolveRequestedApiKey(current, provider, baseUrl, model, request.ApiKey);
+
+    return current with
     {
-        Provider = string.IsNullOrWhiteSpace(request.Provider) ? current.Provider : request.Provider.Trim(),
-        BaseUrl = string.IsNullOrWhiteSpace(request.BaseUrl) ? current.BaseUrl : request.BaseUrl.Trim().TrimEnd('/'),
-        Model = string.IsNullOrWhiteSpace(request.Model) ? current.Model : request.Model.Trim(),
-        ApiKey = string.IsNullOrWhiteSpace(request.ApiKey) ? current.ApiKey : NormalizeApiKey(request.ApiKey)
+        Provider = provider,
+        BaseUrl = baseUrl,
+        Model = model,
+        ApiKey = apiKey
     };
+}
+
+static string ResolveRequestedApiKey(
+    RuntimeModelSettings current,
+    string provider,
+    string baseUrl,
+    string model,
+    string? requestedApiKey)
+{
+    if (!string.IsNullOrWhiteSpace(requestedApiKey))
+    {
+        return NormalizeApiKey(requestedApiKey);
+    }
+
+    return string.Equals(provider, current.Provider, StringComparison.OrdinalIgnoreCase) &&
+           string.Equals(baseUrl, current.BaseUrl, StringComparison.OrdinalIgnoreCase) &&
+           string.Equals(model, current.Model, StringComparison.OrdinalIgnoreCase)
+        ? current.ApiKey
+        : "";
+}
+
+static string NormalizeProvider(string? provider, string fallback)
+{
+    var value = string.IsNullOrWhiteSpace(provider) ? fallback : provider.Trim().ToLowerInvariant();
+    return value switch
+    {
+        "deepseek" => "deepseek",
+        "gemini" => "gemini",
+        "relay" or "openai-compatible" or "openai_compatible" or "proxy" => "relay",
+        "custom" => "custom",
+        _ => "custom"
+    };
+}
+
+static string NormalizeBaseUrl(string? baseUrl, string provider, string fallback)
+{
+    if (!string.IsNullOrWhiteSpace(baseUrl))
+    {
+        return baseUrl.Trim().TrimEnd('/');
+    }
+
+    return provider switch
+    {
+        "deepseek" => DefaultModelBaseUrl,
+        "gemini" => GeminiOpenAiBaseUrl,
+        _ => string.IsNullOrWhiteSpace(fallback) ? DefaultModelBaseUrl : fallback.Trim().TrimEnd('/')
+    };
+}
+
+static string NormalizeModel(string? model, string provider, string fallback)
+{
+    if (!string.IsNullOrWhiteSpace(model))
+    {
+        return model.Trim();
+    }
+
+    return provider switch
+    {
+        "deepseek" => DefaultModel,
+        "gemini" => GeminiDefaultModel,
+        _ => string.IsNullOrWhiteSpace(fallback) ? DefaultModel : fallback.Trim()
+    };
+}
 
 static async Task<TestResponse> TestModelAsync(HttpClient httpClient, RuntimeModelSettings settings, CancellationToken cancellationToken)
 {
@@ -498,7 +605,7 @@ static async Task<ToolChatResult> SendToolChatAsync(
 {
     try
     {
-        var endpointText = $"{settings.BaseUrl.TrimEnd('/')}/chat/completions";
+        var endpointText = BuildChatCompletionsEndpoint(settings);
         if (!Uri.TryCreate(endpointText, UriKind.Absolute, out var endpoint) ||
             (endpoint.Scheme != Uri.UriSchemeHttps && endpoint.Scheme != Uri.UriSchemeHttp))
         {
@@ -521,7 +628,7 @@ static async Task<ToolChatResult> SendToolChatAsync(
             ["messages"] = messages,
             ["stream"] = false,
             ["max_tokens"] = 1600,
-            ["tools"] = tools.Select(ToOpenAiToolDefinition).ToArray(),
+            ["tools"] = tools.Where(IsModelCallableTool).Select(ToOpenAiToolDefinition).ToArray(),
             ["tool_choice"] = "auto"
         };
 
@@ -533,7 +640,7 @@ static async Task<ToolChatResult> SendToolChatAsync(
 
         if (!response.IsSuccessStatusCode)
         {
-            return ToolChatResult.Fail(FormatModelError(response.StatusCode, body));
+            return ToolChatResult.Fail(FormatModelError(response.StatusCode, body, endpointText));
         }
 
         using var document = JsonDocument.Parse(body);
@@ -595,6 +702,19 @@ static Dictionary<string, object?> ToOpenAiToolDefinition(McpToolDescriptor tool
     };
 }
 
+static bool IsModelCallableTool(McpToolDescriptor tool) =>
+    !IsBlockedTool(tool.Name);
+
+static bool IsBlockedTool(string tool) =>
+    new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "open_doc",
+        "save_doc",
+        "close_doc",
+        "close_slot",
+        "spawn_slot"
+    }.Contains(tool);
+
 static async Task<PlanBuildResult> BuildExecutionPlanAsync(
     HttpClient httpClient,
     RuntimeModelSettings settings,
@@ -614,16 +734,17 @@ static async Task<PlanBuildResult> BuildExecutionPlanAsync(
         return new PlanBuildResult(false, "Please enter an API key, or try a supported local template such as listing objects or scaling selected objects.", null, "");
     }
 
-    var toolsText = availableTools.Count == 0
+    var callableTools = availableTools.Where(IsModelCallableTool).ToArray();
+    var toolsText = callableTools.Length == 0
         ? "No live MCP tools were discovered. Prefer run_python, list_objects, get_selection, and run_command only if available."
-        : string.Join("\n", availableTools.Select(tool => $"- {tool.Name}: {tool.Description} schema={tool.InputSchemaJson}"));
+        : string.Join("\n", callableTools.Select(tool => $"- {tool.Name}: {tool.Description} schema={tool.InputSchemaJson}"));
 
     var prompt = string.Join("\n",
         "Convert the user's Rhino task into a safe Rhino MCP tool-call plan.",
         "Return JSON only. Do not use Markdown.",
         "Only use tools from this live MCP list:",
         toolsText,
-        "Do not use open_doc, save_doc, close_doc, or close_slot.",
+        "Do not use open_doc, save_doc, close_doc, close_slot, or spawn_slot.",
         "Do not access local files, URLs, environment variables, or external processes.",
         "For geometry edits, prefer run_python with __rhino_doc__.",
         "JSON format:",
@@ -989,23 +1110,8 @@ async Task<string?> EnsureRhinoSlotAsync(
         }
     }
 
-    if (!HasTool(tools, "spawn_slot"))
-    {
-        UpdateSlotStatus("no slot and spawn_slot unavailable");
-        return null;
-    }
-
-    var spawnRaw = await CallRhinoMcpToolAsync(client, "spawn_slot", new Dictionary<string, object?> { ["version"] = "8" }, cancellationToken);
-    var spawnResult = ParseRhinoToolResult(spawnRaw);
-    if (!spawnResult.Ok)
-    {
-        UpdateSlotStatus($"spawn failed: {spawnResult.ErrorMessage}");
-        return null;
-    }
-
-    var spawned = ExtractFirstSlotId(spawnResult.PayloadJson);
-    UpdateSlotStatus(string.IsNullOrWhiteSpace(spawned) ? "spawned slot" : $"spawned: {spawned}");
-    return spawned;
+    UpdateSlotStatus("no active Rhino MCP slot");
+    return null;
 }
 
 static string? ExtractFirstSlotId(string payloadJson)
@@ -1053,15 +1159,7 @@ static string? ReadSlotId(JsonElement element)
 static OperationExecutionResult ValidateMcpOperation(ExecutionOperation operation)
 {
     var tool = operation.Tool ?? "";
-    var blockedTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-    {
-        "open_doc",
-        "save_doc",
-        "close_doc",
-        "close_slot"
-    };
-
-    if (blockedTools.Contains(tool))
+    if (IsBlockedTool(tool))
     {
         return OperationExecutionResult.Fail($"Blocked `{tool}` because it can open, save, close, or terminate documents/sessions.");
     }
@@ -1391,7 +1489,7 @@ static async Task<ModelCallResult> SendChatAsync(
 {
     try
     {
-        var endpointText = $"{settings.BaseUrl.TrimEnd('/')}/chat/completions";
+        var endpointText = BuildChatCompletionsEndpoint(settings);
         if (!Uri.TryCreate(endpointText, UriKind.Absolute, out var endpoint) ||
             (endpoint.Scheme != Uri.UriSchemeHttps && endpoint.Scheme != Uri.UriSchemeHttp))
         {
@@ -1429,7 +1527,7 @@ static async Task<ModelCallResult> SendChatAsync(
 
         if (!response.IsSuccessStatusCode)
         {
-            return ModelCallResult.Fail(FormatModelError(response.StatusCode, body));
+            return ModelCallResult.Fail(FormatModelError(response.StatusCode, body, endpointText));
         }
 
         using var document = JsonDocument.Parse(body);
@@ -1463,7 +1561,7 @@ static async Task<ModelCallResult> SendChatAsync(
     }
 }
 
-static string FormatModelError(HttpStatusCode statusCode, string body)
+static string FormatModelError(HttpStatusCode statusCode, string body, string endpointText)
 {
     var hint = statusCode switch
     {
@@ -1476,7 +1574,7 @@ static string FormatModelError(HttpStatusCode statusCode, string body)
         _ => "The API returned an error."
     };
 
-    return $"Model request failed: HTTP {(int)statusCode}. {hint} Service response: {SummarizeBody(body)}";
+    return $"Model request failed: HTTP {(int)statusCode}. {hint} Request URL: {endpointText}. Service response: {SummarizeBody(body)}";
 }
 
 static string SummarizeBody(string body)
@@ -1497,6 +1595,27 @@ static string FormatToolCalls(IReadOnlyList<ToolCallLog> calls)
     }
 
     return string.Join("\n", calls.Select(call => $"- {call.Tool}: {call.Status} - {call.ResultSummary}"));
+}
+
+static string BuildChatCompletionsEndpoint(RuntimeModelSettings settings)
+{
+    var normalized = settings.BaseUrl.Trim().TrimEnd('/');
+    if (normalized.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+    {
+        return normalized;
+    }
+
+    if (normalized.EndsWith("/v1", StringComparison.OrdinalIgnoreCase) ||
+        normalized.EndsWith("/v1beta/openai", StringComparison.OrdinalIgnoreCase))
+    {
+        return $"{normalized}/chat/completions";
+    }
+
+    return settings.Provider switch
+    {
+        "deepseek" or "gemini" => $"{normalized}/chat/completions",
+        _ => $"{normalized}/v1/chat/completions"
+    };
 }
 
 static string? FindRhinoMcpRouter()
@@ -1649,6 +1768,116 @@ void AddRecentToolCall(ToolCallLog log)
     }
 }
 
+static RuntimeModelSettings LoadInitialModelSettings()
+{
+    var saved = LoadSavedModelSettings();
+    var provider = NormalizeProvider(saved.Provider, DefaultProvider);
+    var baseUrl = NormalizeBaseUrl(saved.BaseUrl, provider, GetDefaultBaseUrl(provider));
+    var model = NormalizeModel(saved.Model, provider, GetDefaultModel(provider));
+    var rememberApiKey = saved.RememberApiKey;
+    var apiKey = rememberApiKey ? ReadSavedApiKey() : "";
+
+    return new RuntimeModelSettings(provider, baseUrl, model, apiKey, rememberApiKey);
+}
+
+static ModelSettingsResponse CreateModelSettingsResponse(RuntimeModelSettings settings, bool hasSavedApiKey) =>
+    new(
+        Provider: settings.Provider,
+        BaseUrl: settings.BaseUrl,
+        Model: settings.Model,
+        ApiKeyPreview: MaskSecret(settings.ApiKey),
+        RememberApiKey: settings.RememberApiKey,
+        HasSavedApiKey: hasSavedApiKey);
+
+static SavedModelSettings LoadSavedModelSettings()
+{
+    try
+    {
+        var path = GetSettingsPath();
+        if (!File.Exists(path))
+        {
+            return new SavedModelSettings(null, null, null, false);
+        }
+
+        var saved = JsonSerializer.Deserialize<SavedModelSettings>(File.ReadAllText(path), CreateJsonOptions());
+        return saved ?? new SavedModelSettings(null, null, null, false);
+    }
+    catch
+    {
+        return new SavedModelSettings(null, null, null, false);
+    }
+}
+
+static void SaveModelSettings(RuntimeModelSettings settings)
+{
+    try
+    {
+        var path = GetSettingsPath();
+        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? AppContext.BaseDirectory);
+        var saved = new SavedModelSettings(settings.Provider, settings.BaseUrl, settings.Model, settings.RememberApiKey);
+        var json = JsonSerializer.Serialize(saved, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true });
+        File.WriteAllText(path, json, Encoding.UTF8);
+    }
+    catch
+    {
+        // Settings persistence must not break model usage.
+    }
+}
+
+static string GetSettingsPath()
+{
+    var appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    var root = string.IsNullOrWhiteSpace(appData)
+        ? AppContext.BaseDirectory
+        : Path.Combine(appData, "RhinoAiAgent");
+
+    return Path.Combine(root, "settings.json");
+}
+
+static string GetDefaultBaseUrl(string provider) =>
+    provider switch
+    {
+        "gemini" => GeminiOpenAiBaseUrl,
+        "deepseek" => DefaultModelBaseUrl,
+        _ => DefaultModelBaseUrl
+    };
+
+static string GetDefaultModel(string provider) =>
+    provider switch
+    {
+        "gemini" => GeminiDefaultModel,
+        "deepseek" => DefaultModel,
+        _ => DefaultModel
+    };
+
+static string ReadSavedApiKey() => CredentialStore.Read(CredentialTargetName) ?? "";
+
+static bool HasSavedApiKey() => !string.IsNullOrWhiteSpace(ReadSavedApiKey());
+
+static void WriteSavedApiKey(string apiKey)
+{
+    try
+    {
+        CredentialStore.Write(CredentialTargetName, apiKey);
+    }
+    catch
+    {
+        // Credential storage failures are surfaced by hasSavedApiKey=false.
+    }
+}
+
+static void DeleteSavedApiKey()
+{
+    try
+    {
+        CredentialStore.Delete(CredentialTargetName);
+    }
+    catch
+    {
+        // Missing or unavailable credential stores are non-fatal.
+    }
+}
+
 static string MaskSecret(string? value)
 {
     if (string.IsNullOrWhiteSpace(value))
@@ -1731,19 +1960,30 @@ internal sealed record ModelSettingsRequest(
     string? Provider,
     string? BaseUrl,
     string? Model,
-    string? ApiKey);
+    string? ApiKey,
+    bool? RememberApiKey,
+    bool? ClearSavedApiKey);
 
 internal sealed record RuntimeModelSettings(
     string Provider,
     string BaseUrl,
     string Model,
-    string ApiKey);
+    string ApiKey,
+    bool RememberApiKey);
 
 internal sealed record ModelSettingsResponse(
     string Provider,
     string BaseUrl,
     string Model,
-    string ApiKeyPreview);
+    string ApiKeyPreview,
+    bool RememberApiKey,
+    bool HasSavedApiKey);
+
+internal sealed record SavedModelSettings(
+    string? Provider,
+    string? BaseUrl,
+    string? Model,
+    bool RememberApiKey);
 
 internal sealed record TestResponse(
     bool Ok,
@@ -1888,3 +2128,139 @@ internal sealed record ModelCallResult(
 internal sealed record RouterEnvironment(
     string? HomeOverride,
     IDictionary<string, string?>? EnvironmentVariables);
+
+internal static class CredentialStore
+{
+    private const int CredentialTypeGeneric = 1;
+    private const int CredentialPersistLocalMachine = 2;
+    private const int ErrorNotFound = 1168;
+
+    public static string? Read(string targetName)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return null;
+        }
+
+        if (!CredRead(targetName, CredentialTypeGeneric, 0, out var credentialPtr))
+        {
+            return null;
+        }
+
+        try
+        {
+            var credential = Marshal.PtrToStructure<NativeCredential>(credentialPtr);
+            if (credential.CredentialBlobSize <= 0 || credential.CredentialBlob == IntPtr.Zero)
+            {
+                return "";
+            }
+
+            var bytes = new byte[credential.CredentialBlobSize];
+            Marshal.Copy(credential.CredentialBlob, bytes, 0, bytes.Length);
+            return Encoding.Unicode.GetString(bytes).TrimEnd('\0');
+        }
+        finally
+        {
+            CredFree(credentialPtr);
+        }
+    }
+
+    public static void Write(string targetName, string secret)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(secret))
+        {
+            return;
+        }
+
+        var targetNamePtr = IntPtr.Zero;
+        var blobPtr = IntPtr.Zero;
+        var userNamePtr = IntPtr.Zero;
+
+        try
+        {
+            var bytes = Encoding.Unicode.GetBytes(secret);
+            targetNamePtr = Marshal.StringToCoTaskMemUni(targetName);
+            blobPtr = Marshal.AllocCoTaskMem(bytes.Length);
+            Marshal.Copy(bytes, 0, blobPtr, bytes.Length);
+            userNamePtr = Marshal.StringToCoTaskMemUni("RhinoAiAgent");
+
+            var credential = new NativeCredential
+            {
+                Type = CredentialTypeGeneric,
+                TargetName = targetNamePtr,
+                CredentialBlobSize = bytes.Length,
+                CredentialBlob = blobPtr,
+                Persist = CredentialPersistLocalMachine,
+                UserName = userNamePtr
+            };
+
+            if (!CredWrite(ref credential, 0))
+            {
+                throw new InvalidOperationException($"Credential write failed with Windows error {Marshal.GetLastWin32Error()}.");
+            }
+        }
+        finally
+        {
+            if (targetNamePtr != IntPtr.Zero)
+            {
+                Marshal.FreeCoTaskMem(targetNamePtr);
+            }
+
+            if (blobPtr != IntPtr.Zero)
+            {
+                Marshal.FreeCoTaskMem(blobPtr);
+            }
+
+            if (userNamePtr != IntPtr.Zero)
+            {
+                Marshal.FreeCoTaskMem(userNamePtr);
+            }
+        }
+    }
+
+    public static void Delete(string targetName)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        if (!CredDelete(targetName, CredentialTypeGeneric, 0))
+        {
+            var error = Marshal.GetLastWin32Error();
+            if (error != ErrorNotFound)
+            {
+                throw new InvalidOperationException($"Credential delete failed with Windows error {error}.");
+            }
+        }
+    }
+
+    [DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredRead(string target, int type, int reservedFlag, out IntPtr credentialPtr);
+
+    [DllImport("advapi32.dll", EntryPoint = "CredWriteW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredWrite(ref NativeCredential credential, int flags);
+
+    [DllImport("advapi32.dll", EntryPoint = "CredDeleteW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredDelete(string target, int type, int flags);
+
+    [DllImport("advapi32.dll", SetLastError = false)]
+    private static extern void CredFree(IntPtr buffer);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct NativeCredential
+    {
+        public int Flags;
+        public int Type;
+        public IntPtr TargetName;
+        public IntPtr Comment;
+        public long LastWritten;
+        public int CredentialBlobSize;
+        public IntPtr CredentialBlob;
+        public int Persist;
+        public int AttributeCount;
+        public IntPtr Attributes;
+        public IntPtr TargetAlias;
+        public IntPtr UserName;
+    }
+}

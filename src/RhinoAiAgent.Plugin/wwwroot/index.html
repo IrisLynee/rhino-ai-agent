@@ -61,7 +61,8 @@
       color: #536070;
     }
 
-    input {
+    input,
+    select {
       width: 100%;
       min-height: 34px;
       border: 1px solid #c9d1dc;
@@ -76,6 +77,28 @@
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 8px;
+    }
+
+    .key-row {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 8px;
+      align-items: end;
+    }
+
+    .check {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 34px;
+      color: #536070;
+      font-size: 12px;
+    }
+
+    .check input {
+      width: auto;
+      min-height: 0;
+      margin: 0;
     }
 
     .status {
@@ -237,10 +260,21 @@
     </header>
 
     <section class="settings" aria-label="Model settings">
-      <label>
-        Base URL
-        <input id="baseUrl" value="https://api.deepseek.com">
-      </label>
+      <div class="row">
+        <label>
+          Provider
+          <select id="provider">
+            <option value="deepseek">DeepSeek</option>
+            <option value="gemini">Gemini</option>
+            <option value="relay">OpenAI-compatible relay</option>
+            <option value="custom">Custom</option>
+          </select>
+        </label>
+        <label>
+          Base URL
+          <input id="baseUrl" value="https://api.deepseek.com">
+        </label>
+      </div>
       <div class="row">
         <label>
           Model
@@ -250,6 +284,13 @@
           API Key
           <input id="apiKey" placeholder="sk-..." type="password">
         </label>
+      </div>
+      <div class="key-row">
+        <label class="check">
+          <input id="rememberApiKey" type="checkbox">
+          Remember API key on this computer
+        </label>
+        <button class="secondary" id="clearApiKey" type="button">Clear saved key</button>
       </div>
       <div class="row">
         <button class="secondary" id="testModel" type="button">Test Model</button>
@@ -282,7 +323,7 @@
     </section>
 
     <section class="chat" aria-label="Chat">
-      <div class="message">Enter your DeepSeek API key, then click Test Model.</div>
+      <div class="message">Choose a model provider, enter an API key, then click Test Model.</div>
     </section>
 
     <footer>
@@ -302,15 +343,41 @@
     const slotStatus = document.querySelector("#slotStatus");
     const toolList = document.querySelector("#toolList");
     const toolCallList = document.querySelector("#toolCallList");
+    const provider = document.querySelector("#provider");
     const baseUrl = document.querySelector("#baseUrl");
     const model = document.querySelector("#model");
     const apiKey = document.querySelector("#apiKey");
+    const rememberApiKey = document.querySelector("#rememberApiKey");
     const message = document.querySelector("#message");
     const send = document.querySelector("#send");
     const stop = document.querySelector("#stop");
     const testModel = document.querySelector("#testModel");
     const testRhino = document.querySelector("#testRhino");
     const makePlan = document.querySelector("#makePlan");
+    const clearApiKey = document.querySelector("#clearApiKey");
+
+    const providerPresets = {
+      deepseek: {
+        baseUrl: "https://api.deepseek.com",
+        model: "deepseek-v4-pro",
+        keyPlaceholder: "sk-..."
+      },
+      gemini: {
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+        model: "gemini-2.5-flash",
+        keyPlaceholder: "Google AI Studio API key"
+      },
+      relay: {
+        baseUrl: "",
+        model: "",
+        keyPlaceholder: "Relay API key"
+      },
+      custom: {
+        baseUrl: "",
+        model: "",
+        keyPlaceholder: "API key"
+      }
+    };
 
     function escapeHtml(value) {
       return value
@@ -366,11 +433,54 @@
 
     function currentSettings() {
       return {
-        provider: "deepseek",
+        provider: provider.value,
         baseUrl: baseUrl.value.trim(),
         model: model.value.trim(),
-        apiKey: apiKey.value.trim()
+        apiKey: apiKey.value.trim(),
+        rememberApiKey: rememberApiKey.checked
       };
+    }
+
+    function applyProviderPreset(name, force = true) {
+      const preset = providerPresets[name] || providerPresets.custom;
+      if (force || !baseUrl.value.trim()) {
+        baseUrl.value = preset.baseUrl;
+      }
+
+      if (force || !model.value.trim()) {
+        model.value = preset.model;
+      }
+
+      apiKey.placeholder = preset.keyPlaceholder;
+      apiKey.value = "";
+    }
+
+    function applyModelSettings(data) {
+      provider.value = data.provider || "deepseek";
+      baseUrl.value = data.baseUrl || providerPresets[provider.value]?.baseUrl || "";
+      model.value = data.model || providerPresets[provider.value]?.model || "";
+      rememberApiKey.checked = Boolean(data.rememberApiKey);
+      apiKey.value = "";
+      const preset = providerPresets[provider.value] || providerPresets.custom;
+      apiKey.placeholder = data.hasSavedApiKey && data.apiKeyPreview
+        ? `Saved: ${data.apiKeyPreview}`
+        : preset.keyPlaceholder;
+    }
+
+    async function saveCurrentSettings() {
+      const result = await post("/settings/model", currentSettings());
+      applyModelSettings(result);
+      return result;
+    }
+
+    async function loadModelSettings() {
+      try {
+        const response = await fetch(`${runtimeUrl}/settings/model`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        applyModelSettings(await response.json());
+      } catch {
+        applyProviderPreset(provider.value, false);
+      }
     }
 
     async function post(path, body) {
@@ -416,10 +526,34 @@
       }
     }
 
+    provider.addEventListener("change", () => {
+      applyProviderPreset(provider.value, true);
+      rememberApiKey.checked = false;
+    });
+
+    clearApiKey.addEventListener("click", async () => {
+      clearApiKey.disabled = true;
+      try {
+        const result = await post("/settings/model", {
+          ...currentSettings(),
+          apiKey: "",
+          rememberApiKey: false,
+          clearSavedApiKey: true
+        });
+        applyModelSettings(result);
+        addMessage("Saved API key cleared.");
+      } catch (error) {
+        addMessage(`Clear saved key failed: ${error.message}`);
+      } finally {
+        clearApiKey.disabled = false;
+      }
+    });
+
     testModel.addEventListener("click", async () => {
       testModel.disabled = true;
-      addMessage("Testing DeepSeek model connection...");
+      addMessage(`Testing ${provider.options[provider.selectedIndex].text} model connection...`);
       try {
+        await saveCurrentSettings();
         const result = await post("/test/model", currentSettings());
         addMessage(result.message);
       } catch (error) {
@@ -451,6 +585,7 @@
       send.disabled = true;
       stop.disabled = false;
       try {
+        await saveCurrentSettings();
         const result = await post("/execute", { ...currentSettings(), message: text });
         rhinoStatus.textContent = result.executed ? "Rhino: executed" : "Rhino: pending";
         addMessage(`AI: ${result.reply}`);
@@ -486,6 +621,7 @@
       makePlan.disabled = true;
       addMessage(`Making operation plan for: ${text}`);
       try {
+        await saveCurrentSettings();
         const result = await post("/plan", { ...currentSettings(), message: text });
         addMessage(`Plan: ${result.reply}`);
       } catch (error) {
@@ -501,6 +637,7 @@
       }
     });
 
+    loadModelSettings();
     checkHealth();
     setInterval(checkHealth, 3000);
   </script>
