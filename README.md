@@ -1,6 +1,12 @@
 # Rhino AI Agent
 
-Internal demo prototype for a Rhino 8 AI assistant panel.
+这是我做的一个 Rhino AI 助手。
+我想把 AI 接进 Rhino 里，让它不只是聊天，而是真的能帮我看模型、建东西、改物体、整理图层，出错了也能尽量自己修正。
+这个项目的目标是把 Codex 直接连接 Rhino MCP 那种体验，做成一个更容易安装、也更适合日常使用的 Rhino 插件。
+English
+This is a Rhino AI assistant I’m building.
+I want to connect AI directly into Rhino, so it can do more than chat: it can inspect the model, create geometry, edit objects, organize layers, and try to fix mistakes when something goes wrong.
+The goal is to bring the Codex + Rhino MCP experience into a Rhino plugin that is easier to install and use in everyday work.
 
 ## Current Scope
 
