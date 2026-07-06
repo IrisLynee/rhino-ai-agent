@@ -95,7 +95,9 @@ internal sealed class AiAssistantPanelForm : Form
 
     private async Task LoadPanelAsync(RhinoDoc doc)
     {
-        var htmlPath = Path.Combine(GetPluginDirectory(), "wwwroot", "index.html");
+        var webRoot = Path.Combine(GetPluginDirectory(), "wwwroot");
+        var friendlyHtmlPath = Path.Combine(webRoot, "index-friendly.html");
+        var htmlPath = File.Exists(friendlyHtmlPath) ? friendlyHtmlPath : Path.Combine(webRoot, "index.html");
         if (!File.Exists(htmlPath))
         {
             ShowFallback($"缺少 UI 文件：{htmlPath}");

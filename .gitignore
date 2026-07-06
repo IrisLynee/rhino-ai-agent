@@ -11,6 +11,9 @@ Release/
 *.suo
 *.log
 
+# Generated release artifacts
+release-installer/
+
 # Local secrets and environment files
 .env
 .env.*

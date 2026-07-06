@@ -213,7 +213,7 @@ app.MapPost("/execute", async (ChatRequest request, IHttpClientFactory httpClien
 {
     if (string.IsNullOrWhiteSpace(request.Message))
     {
-        return Results.Json(new ExecuteResponse(false, "Please enter a Rhino task.", false));
+        return Results.Json(CreateExecuteResponse(false, "Please enter a Rhino task.", false));
     }
 
     CancellationTokenSource executionCts;
@@ -222,7 +222,7 @@ app.MapPost("/execute", async (ChatRequest request, IHttpClientFactory httpClien
         if (activeExecutionCts is not null)
         {
             var started = activeExecutionStartedAt is null ? "" : $" Started at {activeExecutionStartedAt:HH:mm:ss}.";
-            return Results.Json(new ExecuteResponse(false, $"A Rhino task is already running.{started} Click Stop to cancel it.", false));
+            return Results.Json(CreateExecuteResponse(false, $"A Rhino task is already running.{started} Click Stop to cancel it.", false));
         }
 
         executionCts = new CancellationTokenSource(TimeSpan.FromMinutes(6));
@@ -236,7 +236,7 @@ app.MapPost("/execute", async (ChatRequest request, IHttpClientFactory httpClien
         var routerPath = FindRhinoMcpRouter();
         if (routerPath is null)
         {
-            return Results.Json(new ExecuteResponse(false, "Rhino MCP router was not found. Install Rhino-MCP-Platform with Yak first.", false));
+            return Results.Json(CreateExecuteResponse(false, "Rhino MCP router was not found. Install Rhino-MCP-Platform with Yak first.", false));
         }
 
         var settings = MergeChatSettings(modelSettings, request);
@@ -247,13 +247,13 @@ app.MapPost("/execute", async (ChatRequest request, IHttpClientFactory httpClien
 
         if (tools.Count == 0)
         {
-            return Results.Json(new ExecuteResponse(false, "Rhino MCP is connected, but it returned no callable tools.", false));
+            return Results.Json(CreateExecuteResponse(false, "Rhino MCP is connected, but it returned no callable tools.", false));
         }
 
         var slot = await EnsureRhinoSlotAsync(client, tools, cancellationToken);
         if (string.IsNullOrWhiteSpace(slot))
         {
-            return Results.Json(new ExecuteResponse(
+            return Results.Json(CreateExecuteResponse(
                 false,
                 "Rhino MCP router is available, but no active Rhino MCP slot is connected. Keep the current Rhino open and run MCPStart in that Rhino command line, then send the task again.",
                 false));
@@ -263,7 +263,7 @@ app.MapPost("/execute", async (ChatRequest request, IHttpClientFactory httpClien
         if (localPlan is not null)
         {
             var localExecution = await ExecutePlanAsync(client, tools, localPlan, slot, cancellationToken);
-            return Results.Json(new ExecuteResponse(
+            return Results.Json(CreateExecuteResponse(
                 localExecution.Ok,
                 localExecution.Message,
                 localExecution.Executed,
@@ -284,7 +284,7 @@ app.MapPost("/execute", async (ChatRequest request, IHttpClientFactory httpClien
 
             if (agentResult.Ok || agentResult.ToolCalls.Count > 0 || !agentResult.CanFallback)
             {
-                return Results.Json(new ExecuteResponse(
+                return Results.Json(CreateExecuteResponse(
                     agentResult.Ok,
                     agentResult.Message,
                     agentResult.ToolCalls.Count > 0,
@@ -302,20 +302,20 @@ app.MapPost("/execute", async (ChatRequest request, IHttpClientFactory httpClien
 
         if (!planResult.Ok || planResult.Plan is null)
         {
-            return Results.Json(new ExecuteResponse(false, planResult.Message, false));
+            return Results.Json(CreateExecuteResponse(false, planResult.Message, false));
         }
 
         var execution = await ExecutePlanAsync(client, tools, planResult.Plan, slot, cancellationToken);
         var reply = $"{execution.Message}\n\nFallback plan:\n```json\n{PrettyJson(planResult.PlanJson)}\n```";
-        return Results.Json(new ExecuteResponse(execution.Ok, reply, execution.Executed, execution.ToolCalls, execution.SafetyBlocked));
+        return Results.Json(CreateExecuteResponse(execution.Ok, reply, execution.Executed, execution.ToolCalls, execution.SafetyBlocked));
     }
     catch (OperationCanceledException)
     {
-        return Results.Json(new ExecuteResponse(false, "The current Rhino task was stopped.", false));
+        return Results.Json(CreateExecuteResponse(false, "The current Rhino task was stopped.", false));
     }
     catch (Exception ex)
     {
-        return Results.Json(new ExecuteResponse(false, $"Rhino execution failed: {ex.Message}", false));
+        return Results.Json(CreateExecuteResponse(false, $"Rhino execution failed: {ex.Message}", false));
     }
     finally
     {
@@ -1247,7 +1247,7 @@ static string? FindBlockedScriptRisk(string text)
     var checks = new (string Pattern, string Message)[]
     {
         (@"\b(open|file|remove|unlink|rmdir|mkdir|makedirs|rename|replace)\s*\(", "Script contains file read/write/delete calls"),
-        (@"\b(os|System\.IO|File|Directory|Path|shutil)\s*\.", "Script contains file-system access"),
+        (@"(?-i:\b(os|System\.IO|File|Directory|Path|shutil)\s*\.)", "Script contains file-system access"),
         (@"\b(requests|urllib|socket|httpx|WebClient|HttpClient)\b", "Script contains network access"),
         (@"\b(environ|GetEnvironmentVariable|getenv)\b", "Script contains environment-variable access"),
         (@"\b(subprocess|Popen|Process\.Start|os\.system|Start-Process|cmd\.exe|powershell)\b", "Script contains external process or shell access"),
@@ -1595,6 +1595,276 @@ static string FormatToolCalls(IReadOnlyList<ToolCallLog> calls)
     }
 
     return string.Join("\n", calls.Select(call => $"- {call.Tool}: {call.Status} - {call.ResultSummary}"));
+}
+
+static ExecuteResponse CreateExecuteResponse(
+    bool ok,
+    string reply,
+    bool executed,
+    IReadOnlyList<ToolCallLog>? toolCalls = null,
+    bool safetyBlocked = false)
+{
+    var calls = toolCalls ?? Array.Empty<ToolCallLog>();
+    var friendlyReply = BuildFriendlyExecutionReply(ok, reply, executed, calls, safetyBlocked);
+    return new ExecuteResponse(ok, reply, executed, calls, safetyBlocked, friendlyReply, reply);
+}
+
+static string BuildFriendlyExecutionReply(
+    bool ok,
+    string rawReply,
+    bool executed,
+    IReadOnlyList<ToolCallLog> toolCalls,
+    bool safetyBlocked)
+{
+    var lines = new List<string>();
+    if (toolCalls.Count > 0)
+    {
+        foreach (var call in toolCalls)
+        {
+            lines.Add(DescribeToolCallForBeginner(call));
+        }
+    }
+    else if (!executed)
+    {
+        lines.Add(TranslatePlainExecutionMessage(rawReply));
+    }
+
+    if (safetyBlocked)
+    {
+        lines.Add("其中有一步被安全规则拦住了：它可能会打开、保存、关闭文件，或者影响当前 Rhino 之外的内容，所以我没有继续执行这一步。");
+    }
+
+    if (toolCalls.Count > 0)
+    {
+        var failed = toolCalls.FirstOrDefault(call =>
+            string.Equals(call.Status, "failed", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(call.Status, "blocked", StringComparison.OrdinalIgnoreCase));
+        if (failed is not null)
+        {
+            lines.Add($"最后没有完全完成，因为 `{failed.Tool}` 这一步失败了：{ExplainErrorForBeginner(failed.ResultSummary)}");
+        }
+        else if (ok)
+        {
+            lines.Add("最后任务已经执行完了，我也把原始执行记录放在下面，方便你需要时再展开查看。");
+        }
+    }
+    else if (ok)
+    {
+        lines.Add("这次没有调用 Rhino 工具，模型只返回了文字说明。");
+    }
+
+    var cleaned = lines
+        .Select(line => line.Trim())
+        .Where(line => !string.IsNullOrWhiteSpace(line))
+        .Distinct()
+        .ToArray();
+
+    return cleaned.Length == 0 ? TranslatePlainExecutionMessage(rawReply) : string.Join("\n", cleaned);
+}
+
+static string DescribeToolCallForBeginner(ToolCallLog call)
+{
+    var action = call.Tool switch
+    {
+        "list_objects" => "我先扫描场景里的物体，读取对象列表和基础信息。",
+        "get_selection" => "我先查看当前 Rhino 里选中了哪些对象。",
+        "list_slots" => "我先检查当前 Rhino 有没有和 MCP 连接上。",
+        "run_python" => "然后我运行了一段 Rhino 脚本，用来创建、修改或检查模型。",
+        "run_csharp" => "然后我运行了一段 Rhino C# 脚本，用来创建、修改或检查模型。",
+        "run_command" => "然后我执行了一条 Rhino 命令。",
+        _ => $"然后我调用了 Rhino 工具 `{call.Tool}`。"
+    };
+
+    if (string.Equals(call.Status, "ok", StringComparison.OrdinalIgnoreCase))
+    {
+        return $"{action} 这一步成功了。{DescribeResultForBeginner(call)}";
+    }
+
+    if (string.Equals(call.Status, "blocked", StringComparison.OrdinalIgnoreCase))
+    {
+        return $"{action} 但这一步被安全规则拦住了：{ExplainErrorForBeginner(call.ResultSummary)}";
+    }
+
+    return $"{action} 但这一步报错了：{ExplainErrorForBeginner(call.ResultSummary)}";
+}
+
+static string DescribeResultForBeginner(ToolCallLog call)
+{
+    if (string.IsNullOrWhiteSpace(call.ResultSummary))
+    {
+        return "";
+    }
+
+    var result = call.ResultSummary.Trim();
+    if (string.Equals(call.Tool, "list_objects", StringComparison.OrdinalIgnoreCase))
+    {
+        var count = TryExtractJsonNumber(result, "count") ?? TryExtractJsonArrayLength(result, "objects");
+        return count is null ? "我拿到了当前场景对象信息。" : $"我看到场景里大约有 {count} 个对象。";
+    }
+
+    if (string.Equals(call.Tool, "get_selection", StringComparison.OrdinalIgnoreCase))
+    {
+        var count = TryExtractJsonNumber(result, "count") ?? TryExtractJsonArrayLength(result, "objects");
+        return count is null ? "我拿到了当前选择信息。" : $"当前大约选中了 {count} 个对象。";
+    }
+
+    if (string.Equals(call.Tool, "run_python", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(call.Tool, "run_csharp", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(call.Tool, "run_command", StringComparison.OrdinalIgnoreCase))
+    {
+        return "Rhino 已经返回了执行结果。";
+    }
+
+    return "";
+}
+
+static string TranslatePlainExecutionMessage(string message)
+{
+    if (string.IsNullOrWhiteSpace(message))
+    {
+        return "这次没有拿到明确的执行结果。";
+    }
+
+    var clean = StripCodeFences(message).Trim();
+    if (clean.Contains("MCPStart", StringComparison.OrdinalIgnoreCase) ||
+        clean.Contains("no active Rhino MCP slot", StringComparison.OrdinalIgnoreCase))
+    {
+        return "现在 Rhino MCP 还没有连到当前这个 Rhino 窗口。请保持当前 Rhino 打开，在 Rhino 命令行里运行 `MCPStart`，然后再试一次。";
+    }
+
+    if (clean.Contains("router was not found", StringComparison.OrdinalIgnoreCase))
+    {
+        return "我没有找到 Rhino MCP 的连接程序，所以现在还不能控制 Rhino。需要先确认 Rhino-MCP-Platform 已经安装好。";
+    }
+
+    if (clean.Contains("API key", StringComparison.OrdinalIgnoreCase))
+    {
+        return "这次主要卡在模型 API Key 或模型连接设置上。请检查 API Key、Base URL 和模型名。";
+    }
+
+    if (clean.Contains("stopped", StringComparison.OrdinalIgnoreCase) ||
+        clean.Contains("cancel", StringComparison.OrdinalIgnoreCase))
+    {
+        return "这次任务已经停止，没有继续修改模型。";
+    }
+
+    return clean.Length <= 500 ? clean : $"{clean[..500]}...";
+}
+
+static string ExplainErrorForBeginner(string error)
+{
+    if (string.IsNullOrWhiteSpace(error))
+    {
+        return "Rhino 没有返回更详细的错误原因。";
+    }
+
+    var clean = StripCodeFences(error).Trim();
+    if ((clean.Contains("Brep", StringComparison.OrdinalIgnoreCase) ||
+         clean.Contains("Rhino.Geometry.Brep", StringComparison.OrdinalIgnoreCase)) &&
+        (clean.Contains("len(", StringComparison.OrdinalIgnoreCase) ||
+         clean.Contains("has no len", StringComparison.OrdinalIgnoreCase) ||
+         clean.Contains("object of type", StringComparison.OrdinalIgnoreCase)))
+    {
+        return "脚本里把一个 Rhino 的三维实体（Brep）当成列表/数组用了，想读取它的长度，但 Brep 本身没有“长度”这个用法。";
+    }
+
+    if (clean.Contains("not connected", StringComparison.OrdinalIgnoreCase) ||
+        clean.Contains("no active", StringComparison.OrdinalIgnoreCase) ||
+        clean.Contains("slot", StringComparison.OrdinalIgnoreCase))
+    {
+        return "当前 Rhino 窗口还没有和 MCP 正式连上，需要在 Rhino 命令行运行 `MCPStart` 后再试。";
+    }
+
+    if (clean.Contains("SyntaxError", StringComparison.OrdinalIgnoreCase))
+    {
+        return "脚本语法写错了，Rhino 没有执行这段脚本。";
+    }
+
+    if (clean.Contains("NameError", StringComparison.OrdinalIgnoreCase))
+    {
+        return "脚本里用了一个没有定义过的名字，所以 Rhino 无法继续执行。";
+    }
+
+    if (clean.Contains("TypeError", StringComparison.OrdinalIgnoreCase))
+    {
+        return "脚本里某个对象类型用错了，例如把几何体、数字或列表混在了不合适的位置。";
+    }
+
+    return clean.Length <= 500 ? clean : $"{clean[..500]}...";
+}
+
+static string StripCodeFences(string text) =>
+    Regex.Replace(text, "```[a-zA-Z0-9_-]*\\s*|```", "").Trim();
+
+static int? TryExtractJsonNumber(string text, string propertyName)
+{
+    try
+    {
+        using var document = JsonDocument.Parse(text);
+        if (TryFindJsonProperty(document.RootElement, propertyName, out var property) &&
+            property.ValueKind == JsonValueKind.Number &&
+            property.TryGetInt32(out var value))
+        {
+            return value;
+        }
+    }
+    catch
+    {
+        return null;
+    }
+
+    return null;
+}
+
+static int? TryExtractJsonArrayLength(string text, string propertyName)
+{
+    try
+    {
+        using var document = JsonDocument.Parse(text);
+        if (TryFindJsonProperty(document.RootElement, propertyName, out var property) &&
+            property.ValueKind == JsonValueKind.Array)
+        {
+            return property.GetArrayLength();
+        }
+    }
+    catch
+    {
+        return null;
+    }
+
+    return null;
+}
+
+static bool TryFindJsonProperty(JsonElement element, string propertyName, out JsonElement property)
+{
+    if (element.ValueKind == JsonValueKind.Object)
+    {
+        if (element.TryGetProperty(propertyName, out property))
+        {
+            return true;
+        }
+
+        foreach (var child in element.EnumerateObject())
+        {
+            if (TryFindJsonProperty(child.Value, propertyName, out property))
+            {
+                return true;
+            }
+        }
+    }
+    else if (element.ValueKind == JsonValueKind.Array)
+    {
+        foreach (var child in element.EnumerateArray())
+        {
+            if (TryFindJsonProperty(child, propertyName, out property))
+            {
+                return true;
+            }
+        }
+    }
+
+    property = default;
+    return false;
 }
 
 static string BuildChatCompletionsEndpoint(RuntimeModelSettings settings)
@@ -2005,7 +2275,9 @@ internal sealed record ExecuteResponse(
     string Reply,
     bool Executed,
     IReadOnlyList<ToolCallLog>? ToolCalls = null,
-    bool SafetyBlocked = false);
+    bool SafetyBlocked = false,
+    string? FriendlyReply = null,
+    string? RawReply = null);
 
 internal sealed record PlanBuildResult(
     bool Ok,
